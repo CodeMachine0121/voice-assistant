@@ -2,6 +2,7 @@
 use crate::focus::FocusRequest;
 use crate::indicator::IndicatorState;
 use crate::permissions_view::PermissionSnapshot;
+use crate::result_popup::ResultPopupState;
 use crate::settings_form::SettingsForm;
 use crate::tasks::{spawn_list_models, ModelsState, TaskEvent, TaskState};
 use crate::tray::TrayCommand;
@@ -141,6 +142,7 @@ impl SettingsSession {
 
 pub struct AppModel {
     pub indicator: IndicatorState,
+    pub result_popup: ResultPopupState,
     /// Last loaded history, shown by the History window.
     pub history: History,
     pub history_open: bool,
@@ -152,12 +154,15 @@ pub struct AppModel {
     pub quit_requested: bool,
     /// The status as last noticed, to tell when time alone has changed it.
     noticed_status: Status,
+    /// Whether the result pop-up had an active animation or feedback timer last frame.
+    popup_timer_active: bool,
 }
 
 impl AppModel {
     pub fn new(now: Instant) -> Self {
         Self {
             indicator: IndicatorState::new(now),
+            result_popup: ResultPopupState::default(),
             history: History::default(),
             history_open: false,
             settings: None,
@@ -165,20 +170,37 @@ impl AppModel {
             history_focus: FocusRequest::default(),
             quit_requested: false,
             noticed_status: Status::Idle,
+            popup_timer_active: false,
         }
     }
 
     /// Takes in every status the engine has published; history is reloaded after each
-    /// finished dictation (Done, or a problem that may still have recorded an entry,
-    /// such as cleanup being skipped). `true` when any status arrived.
+    /// finished action (Done, TaskCompleted, or a problem that may still have recorded
+    /// an entry). Any new listening session closes an open result pop-up so it never
+    /// overlaps the indicator. `true` when any status arrived.
     pub fn drain_statuses(&mut self, services: &Services, now: Instant) -> bool {
         let mut any = false;
         for status in services.engine.status.try_iter() {
             any = true;
-            if matches!(status, Status::Done | Status::Problem(_)) {
-                self.history = services.history_store.load();
+            match status {
+                Status::Listening { .. } => {
+                    self.close_result_popup(services);
+                    self.indicator.set_status(status, now);
+                }
+                Status::TaskCompleted(task) => {
+                    self.history = services.history_store.load();
+                    self.indicator.set_status(Status::Idle, now);
+                    self.result_popup.open(task, now);
+                    self.popup_timer_active = true;
+                }
+                Status::Done | Status::Problem(_) => {
+                    self.history = services.history_store.load();
+                    self.indicator.set_status(status, now);
+                }
+                _ => {
+                    self.indicator.set_status(status, now);
+                }
             }
-            self.indicator.set_status(status, now);
         }
         any
     }
@@ -190,6 +212,16 @@ impl AppModel {
         let expired = status != self.noticed_status && status == Status::Idle;
         self.noticed_status = status;
         expired
+    }
+
+    /// `true` while the result pop-up is sliding in or showing a timed feedback badge,
+    /// and once more on the frame that timer finishes so hidden viewports paint the
+    /// settled state.
+    pub fn popup_needs_paint(&mut self, now: Instant) -> bool {
+        let active = self.result_popup.next_repaint(now).is_some();
+        let paint = active || self.popup_timer_active;
+        self.popup_timer_active = active;
+        paint
     }
 
     /// Opening a window also brings it to the front with keyboard focus, whether it
@@ -225,10 +257,17 @@ impl AppModel {
         self.hand_back_after_last_window(services);
     }
 
+    pub fn close_result_popup(&mut self, services: &Services) {
+        if self.result_popup.close() {
+            self.popup_timer_active = false;
+            self.hand_back_after_last_window(services);
+        }
+    }
+
     /// Once no window is left, the app the user was in gets focus back, so the next
     /// dictation pastes there and not into this app.
     fn hand_back_after_last_window(&self, services: &Services) {
-        if self.settings.is_none() && !self.history_open {
+        if self.settings.is_none() && !self.history_open && !self.result_popup.is_open() {
             (services.app_focus.hand_back)();
         }
     }
@@ -241,7 +280,7 @@ mod tests {
     use chrono::Local;
     use std::sync::Mutex;
     use std::time::Duration;
-    use voice_core::{Action, HistoryEntry, Problem};
+    use voice_core::{Action, HistoryEntry, Problem, TaskResult};
 
     fn entry(text: &str) -> HistoryEntry {
         HistoryEntry {
@@ -519,6 +558,179 @@ mod tests {
             [FocusMove::BringToFront, FocusMove::HandBack],
             "dictating after a window closed leaves focus with the app dictated into"
         );
+    }
+
+    fn task_result(instruction: &str, selection: Option<&str>, result: &str) -> TaskResult {
+        TaskResult {
+            action: Action::AskAi,
+            instruction: instruction.into(),
+            selection: selection.map(str::to_string),
+            result: result.into(),
+        }
+    }
+
+    #[test]
+    fn task_completed_opens_result_popup_reloads_history_and_hides_indicator() {
+        let (services, probe) = test_services();
+        let now = Instant::now();
+        let mut model = AppModel::new(now);
+        store_history(&services, &["We have a meeting tomorrow."]);
+        publish(
+            &probe,
+            &[
+                Status::Working(Action::AskAi),
+                Status::TaskCompleted(task_result(
+                    "翻成英文",
+                    Some("我們明天開會"),
+                    "We have a meeting tomorrow.",
+                )),
+            ],
+        );
+
+        model.drain_statuses(&services, now);
+
+        assert!(model.result_popup.is_open());
+        let view = model.result_popup.view(now).unwrap();
+        assert_eq!(view.instruction, "翻成英文");
+        assert_eq!(view.result, "We have a meeting tomorrow.");
+        assert_eq!(model.indicator.view(now), None);
+        assert_eq!(model.history.entries().len(), 1);
+        assert!(probe.focus_moves().is_empty());
+    }
+
+    #[test]
+    fn listening_working_done_cancelled_and_problem_keep_result_popup_closed() {
+        let (services, probe) = test_services();
+        let now = Instant::now();
+        let mut model = AppModel::new(now);
+        publish(
+            &probe,
+            &[
+                Status::Listening {
+                    action: Action::AskAi,
+                    level: 0.3,
+                },
+                Status::Working(Action::AskAi),
+                Status::Done,
+                Status::Cancelled,
+                Status::Problem(Problem::NoSpeech),
+            ],
+        );
+
+        model.drain_statuses(&services, now);
+
+        assert!(!model.result_popup.is_open());
+    }
+
+    #[test]
+    fn closing_result_popup_hands_focus_back_only_when_no_other_window_is_open() {
+        let (services, probe) = test_services();
+        let now = Instant::now();
+        let mut model = AppModel::new(now);
+        publish(
+            &probe,
+            &[Status::TaskCompleted(task_result("hi", None, "Hello."))],
+        );
+        model.drain_statuses(&services, now);
+
+        // Open Settings while result pop-up is open; closing Settings keeps focus.
+        model.handle_command(TrayCommand::Settings, &services, now);
+        model.close_settings(&services);
+        assert!(!probe.focus_moves().contains(&FocusMove::HandBack));
+
+        // Closing the result pop-up last hands focus back.
+        model.close_result_popup(&services);
+        assert!(!model.result_popup.is_open());
+        assert_eq!(probe.focus_moves().last(), Some(&FocusMove::HandBack));
+    }
+
+    #[test]
+    fn starting_a_new_ask_ai_closes_old_popup_and_shows_latest_result() {
+        let (services, probe) = test_services();
+        let now = Instant::now();
+        let mut model = AppModel::new(now);
+        publish(
+            &probe,
+            &[Status::TaskCompleted(task_result(
+                "first", None, "Result 1",
+            ))],
+        );
+        model.drain_statuses(&services, now);
+        assert!(model.result_popup.is_open());
+
+        publish(
+            &probe,
+            &[Status::Listening {
+                action: Action::AskAi,
+                level: 0.1,
+            }],
+        );
+        model.drain_statuses(&services, now + Duration::from_secs(1));
+        assert!(!model.result_popup.is_open());
+
+        publish(
+            &probe,
+            &[Status::TaskCompleted(task_result(
+                "second", None, "Result 2",
+            ))],
+        );
+        model.drain_statuses(&services, now + Duration::from_secs(2));
+        assert_eq!(
+            model
+                .result_popup
+                .view(now + Duration::from_secs(2))
+                .unwrap()
+                .result,
+            "Result 2"
+        );
+    }
+
+    #[test]
+    fn starting_dictate_or_english_closes_popup_and_does_not_reopen_on_done() {
+        for action in [Action::Dictate, Action::DictateInEnglish] {
+            let (services, probe) = test_services();
+            let now = Instant::now();
+            let mut model = AppModel::new(now);
+            publish(
+                &probe,
+                &[Status::TaskCompleted(task_result("ask", None, "Answer"))],
+            );
+            model.drain_statuses(&services, now);
+            assert!(model.result_popup.is_open());
+
+            publish(
+                &probe,
+                &[
+                    Status::Listening { action, level: 0.2 },
+                    Status::Working(action),
+                    Status::Done,
+                ],
+            );
+            model.drain_statuses(&services, now + Duration::from_secs(1));
+            assert!(!model.result_popup.is_open(), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn popup_needs_paint_fires_during_slide_and_once_when_settled() {
+        let (services, probe) = test_services();
+        let now = Instant::now();
+        let mut model = AppModel::new(now);
+        assert!(!model.popup_needs_paint(now));
+
+        publish(
+            &probe,
+            &[Status::TaskCompleted(task_result("ask", None, "Answer"))],
+        );
+        model.drain_statuses(&services, now);
+
+        assert!(model.popup_needs_paint(now));
+        let settled = now + crate::result_popup::SLIDE_DURATION;
+        assert!(
+            model.popup_needs_paint(settled),
+            "paints final settled frame"
+        );
+        assert!(!model.popup_needs_paint(settled), "idle afterwards");
     }
 
     #[test]

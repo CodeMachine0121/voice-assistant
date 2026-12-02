@@ -1,6 +1,7 @@
 //! The eframe app: owns the windows and the menu-bar icon, and moves messages
 //! between the engine, the tray and the view-model. Drawing and OS glue only.
 use crate::model::AppModel;
+use crate::result_popup::{PopupAction, COPIED_FEEDBACK};
 use crate::tray::{tray_appearance, Tray, TrayCommand};
 use crate::ui;
 use crate::wiring::Services;
@@ -65,6 +66,15 @@ impl eframe::App for VoiceApp {
             ui::indicator::show(&ctx, &view);
         }
 
+        let popup_action = self
+            .model
+            .result_popup
+            .view(now)
+            .and_then(|view| ui::result_popup::show(&ctx, &view));
+        if let Some(action) = popup_action {
+            apply_popup_action(&ctx, &mut self.model, &self.services, action, now);
+        }
+
         if let Some(session) = &mut self.model.settings {
             let focus = &mut self.model.settings_focus;
             if ui::settings::show(&ctx, session, &self.services, focus, now) {
@@ -85,6 +95,30 @@ impl eframe::App for VoiceApp {
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         egui::Rgba::TRANSPARENT.to_array()
+    }
+}
+
+/// Applies one user action emitted by the result pop-up viewport.
+fn apply_popup_action(
+    ctx: &egui::Context,
+    model: &mut AppModel,
+    services: &Services,
+    action: PopupAction,
+    now: Instant,
+) {
+    match action {
+        PopupAction::Copy => {
+            if let Some(text) = model.result_popup.mark_copied(now) {
+                ctx.copy_text(text);
+                ctx.request_repaint_after(COPIED_FEEDBACK);
+            }
+        }
+        PopupAction::ToggleSelection => {
+            model.result_popup.toggle_selection();
+        }
+        PopupAction::Close => {
+            model.close_result_popup(services);
+        }
     }
 }
 
@@ -111,13 +145,23 @@ fn take_in_messages(
         return;
     }
     let expired = model.status_expired(now);
+    let popup_paint = model.popup_needs_paint(now);
     let hidden = ctx.input(|i| i.viewport().visible() == Some(false));
-    if (changed || expired) && hidden {
+    if (changed || expired || popup_paint) && hidden {
         ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
         ctx.request_repaint();
     }
-    if let Some(wait) = model.indicator.time_to_expiry(now) {
-        ctx.request_repaint_after(wait + Duration::from_millis(20));
+    let indicator_wait = model
+        .indicator
+        .time_to_expiry(now)
+        .map(|wait| wait + Duration::from_millis(20));
+    let popup_wait = model.result_popup.next_repaint(now);
+    let next_wait = match (indicator_wait, popup_wait) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    if let Some(wait) = next_wait {
+        ctx.request_repaint_after(wait);
     }
 }
 
@@ -256,6 +300,103 @@ mod tests {
             .unwrap()
             .iter()
             .any(|d| *d >= wait && *d <= wait + Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn task_completed_while_hidden_wakes_paint_and_schedules_slide_frames() {
+        let (services, probe) = test_services();
+        let now = Instant::now();
+        let mut model = AppModel::new(now);
+        let (_tx, rx) = unbounded();
+        probe.send_status(voice_core::Status::TaskCompleted(voice_core::TaskResult {
+            action: voice_core::Action::AskAi,
+            instruction: "翻成英文".into(),
+            selection: Some("早安".into()),
+            result: "Good morning.".into(),
+        }));
+
+        let (_ctx, commands) = logic_at(now, true, &mut model, &services, &rx);
+        assert!(model.result_popup.is_open());
+        assert!(commands.contains(&ViewportCommand::RequestPaintWhileHidden));
+
+        // Final settled frame paints once while hidden, then goes idle.
+        let settled = now + crate::result_popup::SLIDE_DURATION;
+        let (_ctx, settled_cmds) = logic_at(settled, true, &mut model, &services, &rx);
+        assert!(settled_cmds.contains(&ViewportCommand::RequestPaintWhileHidden));
+        let (_ctx, idle_cmds) = logic_at(settled, true, &mut model, &services, &rx);
+        assert!(idle_cmds.is_empty());
+    }
+
+    #[test]
+    fn apply_popup_action_handles_copy_toggle_and_close() {
+        let (services, probe) = test_services();
+        let now = Instant::now();
+        let mut model = AppModel::new(now);
+        model.result_popup.open(
+            voice_core::TaskResult {
+                action: voice_core::Action::AskAi,
+                instruction: "翻成英文".into(),
+                selection: Some("早安".into()),
+                result: "Good morning.".into(),
+            },
+            now,
+        );
+        let ctx = egui::Context::default();
+
+        apply_popup_action(
+            &ctx,
+            &mut model,
+            &services,
+            PopupAction::ToggleSelection,
+            now,
+        );
+        assert!(
+            model
+                .result_popup
+                .view(now)
+                .unwrap()
+                .selection
+                .unwrap()
+                .expanded
+        );
+
+        apply_popup_action(&ctx, &mut model, &services, PopupAction::Copy, now);
+        assert!(model.result_popup.view(now).unwrap().copied);
+        assert!(model.result_popup.is_open());
+
+        apply_popup_action(&ctx, &mut model, &services, PopupAction::Close, now);
+        assert!(!model.result_popup.is_open());
+        assert_eq!(probe.focus_moves(), [FocusMove::HandBack]);
+    }
+
+    #[test]
+    fn logic_picks_the_sooner_repaint_when_both_indicator_and_popup_timers_run() {
+        let (services, probe) = test_services();
+        let now = Instant::now();
+        let mut model = AppModel::new(now);
+        let (_tx, rx) = unbounded();
+        model.result_popup.open(
+            voice_core::TaskResult {
+                action: voice_core::Action::AskAi,
+                instruction: "hi".into(),
+                selection: None,
+                result: "Hello.".into(),
+            },
+            now,
+        );
+        probe.send_status(voice_core::Status::Done);
+        let ctx = egui::Context::default();
+        let _ = ctx.run_logic(&RawInput::default(), |_| {});
+        let delays = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = delays.clone();
+        ctx.set_request_repaint_callback(move |info| seen.lock().unwrap().push(info.delay));
+
+        let _ = ctx.run_logic(&RawInput::default(), |ctx| {
+            take_in_messages(ctx, &mut model, &services, &rx, now)
+        });
+
+        let popup_wait = model.result_popup.next_repaint(now).unwrap();
+        assert!(delays.lock().unwrap().iter().any(|d| *d <= popup_wait));
     }
 
     #[test]

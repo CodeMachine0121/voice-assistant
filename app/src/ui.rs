@@ -2,6 +2,7 @@
 //! in the view-model modules; this layer only turns it into egui calls.
 pub mod history;
 pub mod indicator;
+pub mod result_popup;
 pub mod settings;
 pub mod theme;
 
