@@ -399,4 +399,80 @@ mod tests {
         assert!(check(false, true, false));
         assert!(!check(true, false, false));
     }
+
+    #[test]
+    fn long_result_renders_within_clamped_height_and_scrolls_without_allowing_edits() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let t0 = Instant::now();
+        let long_result = (0..40)
+            .map(|i| format!("Line {i:02}: detailed answer content"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut state = ResultPopupState::default();
+        state.open(task(None, &long_result), t0);
+        let view = state.view(t0 + SLIDE_DURATION).unwrap();
+        assert_eq!(view.size.y, crate::result_popup::POPUP_MAX_HEIGHT);
+
+        let (_, initial_texts) = render(&ctx, &view, Vec::new());
+        let (_, body_rect) = initial_texts
+            .iter()
+            .find(|(t, _)| t.contains("Line 00:"))
+            .expect("long result body drawn");
+        let initial_top = body_rect.top();
+
+        // Scroll downward over the result area; the scrolled content moves upward.
+        let scroll_pos = Pos2::new(view.size.x / 2.0, view.size.y - 40.0);
+        let scroll_events = vec![
+            Event::PointerMoved(scroll_pos),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, -240.0),
+                modifiers: Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Trackpad,
+            },
+        ];
+        let _ = render(&ctx, &view, scroll_events);
+        let (_, after_scroll) = render(&ctx, &view, Vec::new());
+        let (_, scrolled_rect) = after_scroll
+            .iter()
+            .find(|(t, _)| t.contains("Line 00:"))
+            .expect("long result body still drawn after scrolling");
+        assert!(
+            scrolled_rect.top() < initial_top,
+            "expected scroll offset to move content upward: before={initial_top}, after={}",
+            scrolled_rect.top()
+        );
+    }
+
+    #[test]
+    fn draws_cleanly_in_both_dark_and_light_modes() {
+        let t0 = Instant::now();
+        let mut state = ResultPopupState::default();
+        state.open(
+            task(Some("我們明天開會"), "We have a meeting tomorrow."),
+            t0,
+        );
+        let view = state.view(t0 + SLIDE_DURATION).unwrap();
+
+        for (dark, visuals) in [
+            (true, egui::Visuals::dark()),
+            (false, egui::Visuals::light()),
+        ] {
+            let ctx = egui::Context::default();
+            crate::ui::theme::apply(&ctx);
+            ctx.set_visuals(visuals);
+            let (_, texts) = render(&ctx, &view, Vec::new());
+            let all: Vec<&str> = texts.iter().map(|(t, _)| t.as_str()).collect();
+            assert!(all.contains(&"Ask AI"), "dark={dark}: {all:?}");
+            assert!(all.contains(&"翻成英文"), "dark={dark}: {all:?}");
+            assert!(
+                all.contains(&"We have a meeting tomorrow."),
+                "dark={dark}: {all:?}"
+            );
+            assert!(all.contains(&"Copy"), "dark={dark}: {all:?}");
+            assert!(all.contains(&"×"), "dark={dark}: {all:?}");
+        }
+    }
 }

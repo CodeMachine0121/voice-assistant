@@ -167,18 +167,21 @@ pub fn popup_size(
     result: &str,
     selection: Option<&SelectionPreview<'_>>,
 ) -> Vec2 {
+    if instruction.is_empty() && result.is_empty() && selection.is_none() {
+        return Vec2::new(POPUP_WIDTH, POPUP_MIN_HEIGHT);
+    }
     let instruction_lines = estimate_lines(instruction, 48).min(3) as f32;
-    let result_lines = estimate_lines(result, 42).max(1) as f32;
+    let result_lines = estimate_lines(result, 42).max(2) as f32;
     let selection_height = match selection {
         None => 0.0,
-        Some(sel) if !sel.expanded => 28.0,
+        Some(sel) if !sel.expanded => 32.0,
         Some(sel) => {
             let lines = estimate_lines(sel.text, 52).clamp(1, 4) as f32;
-            34.0 + lines * 17.0
+            44.0 + lines * 18.0
         }
     };
-    let chrome = 96.0;
-    let estimated = chrome + instruction_lines * 18.0 + selection_height + result_lines * 21.0;
+    let chrome = 136.0;
+    let estimated = chrome + instruction_lines * 18.0 + selection_height + result_lines * 22.0;
     Vec2::new(
         POPUP_WIDTH,
         estimated.clamp(POPUP_MIN_HEIGHT, POPUP_MAX_HEIGHT),
@@ -315,9 +318,13 @@ mod tests {
 
     #[test]
     fn long_results_clamp_to_max_height_and_short_results_keep_min_height() {
-        let short = popup_size("hi", "", None);
+        let short = popup_size("", "", None);
         assert_eq!(short.x, POPUP_WIDTH);
         assert_eq!(short.y, POPUP_MIN_HEIGHT);
+
+        let one_line = popup_size("hi", "Hello.", None);
+        assert_eq!(one_line.x, POPUP_WIDTH);
+        assert!(one_line.y >= POPUP_MIN_HEIGHT && one_line.y < POPUP_MAX_HEIGHT);
 
         let long_result = (0..40)
             .map(|i| format!("Line {i}: a long line of output text"))

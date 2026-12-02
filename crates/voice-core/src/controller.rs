@@ -173,13 +173,16 @@ mod tests {
 
     #[test]
     fn stopping_at_exactly_half_a_second_counts() {
-        let t0 = Instant::now();
-        let mut c = started(Dictate, t0);
+        for action in Action::ALL {
+            let t0 = Instant::now();
+            let mut c = started(action, t0);
 
-        assert_eq!(
-            c.handle(tap(Dictate), t0 + ms(500)),
-            Some(Command::StopAndProcess)
-        );
+            assert_eq!(
+                c.handle(tap(action), t0 + ms(500)),
+                Some(Command::StopAndProcess),
+                "{action:?}"
+            );
+        }
     }
 
     #[test]

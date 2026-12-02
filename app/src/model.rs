@@ -623,6 +623,39 @@ mod tests {
     }
 
     #[test]
+    fn problem_and_cancelled_statuses_show_indicator_duration_without_opening_popup() {
+        let cases = [
+            (
+                Status::Problem(Problem::SelectionTooLong),
+                "Selection too long — select at most 10,000 characters",
+                Duration::from_secs(5),
+            ),
+            (
+                Status::Problem(Problem::MicrophonePermission),
+                "Microphone access needed – System Settings › Privacy & Security › Microphone",
+                Duration::from_secs(5),
+            ),
+            (Status::Cancelled, "Cancelled", Duration::from_secs(2)),
+        ];
+
+        for (status, expected_text, duration) in cases {
+            let (services, probe) = test_services();
+            let now = Instant::now();
+            let mut model = AppModel::new(now);
+            publish(&probe, &[status]);
+            model.drain_statuses(&services, now);
+
+            assert!(!model.result_popup.is_open());
+            assert_eq!(model.indicator.view(now).unwrap().text, expected_text);
+            assert!(model
+                .indicator
+                .view(now + duration - Duration::from_millis(1))
+                .is_some());
+            assert_eq!(model.indicator.view(now + duration), None);
+        }
+    }
+
+    #[test]
     fn closing_result_popup_hands_focus_back_only_when_no_other_window_is_open() {
         let (services, probe) = test_services();
         let now = Instant::now();
