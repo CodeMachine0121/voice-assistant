@@ -10,7 +10,7 @@ use crate::settings_form::{
 use crate::shortcut_names::key_caps;
 use crate::tasks::ModelsState;
 use crate::ui::theme::{
-    self, card_frame, inset_frame, primary_button, row_divider, status_pill, subtle_button,
+    card_frame, inset_frame, primary_button, row_divider, status_pill, subtle_button,
     toggle_switch, Palette,
 };
 use crate::ui::{action_colour, follow_focus, OK_COLOUR, PROBLEM_COLOUR};
@@ -126,7 +126,7 @@ fn shortcuts(ui: &mut egui::Ui, palette: &Palette) {
         if idx > 0 {
             row_divider(ui, palette);
         }
-        let left_width = (ui.available_width() - 180.0).max(160.0);
+        let left_width = (ui.available_width() - 206.0).max(140.0);
         ui.horizontal(|ui| {
             let dot_colour = action_colour(*action);
             let (dot_rect, _) =
@@ -263,7 +263,7 @@ fn writing_uses(ui: &mut egui::Ui, palette: &Palette, session: &SettingsSession)
         if idx > 0 {
             ui.add_space(4.0);
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(action.label())
                     .strong()
@@ -366,7 +366,7 @@ fn model_row(
     add_choice: impl FnOnce(&mut egui::Ui),
 ) -> bool {
     let mut refresh = false;
-    let left_width = (ui.available_width() - 270.0).max(140.0);
+    let left_width = (ui.available_width() - 258.0).max(120.0);
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
             egui::Vec2::new(left_width, 0.0),
@@ -385,7 +385,10 @@ fn model_row(
             },
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            refresh = ui.button("⟳").on_hover_text("Refresh").clicked();
+            refresh = ui
+                .add(egui::Button::new("⟳").min_size(egui::Vec2::new(28.0, 26.0)))
+                .on_hover_text("Refresh")
+                .clicked();
             add_choice(ui);
         });
     });
@@ -400,20 +403,7 @@ fn choice_row(
     description: &str,
     add_choice: impl FnOnce(&mut egui::Ui),
 ) {
-    choice_row_reserved(ui, palette, title, description, 240.0, add_choice);
-}
-
-/// Label and description on the left (wrapped within `available - right_reserved`),
-/// `add_choice` right-aligned.
-fn choice_row_reserved(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    title: &str,
-    description: &str,
-    right_reserved: f32,
-    add_choice: impl FnOnce(&mut egui::Ui),
-) {
-    let left_width = (ui.available_width() - right_reserved).max(140.0);
+    let left_width = (ui.available_width() - 240.0).max(120.0);
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
             egui::Vec2::new(left_width, 0.0),
@@ -476,34 +466,40 @@ fn speech_rows(
     row_divider(ui, palette);
 
     let status = session.key_status;
-    let mut remove = false;
-    let key_reserved = if matches!(status, KeyStatus::Saved | KeyStatus::Unreadable) {
-        310.0
-    } else {
-        220.0
-    };
-    choice_row_reserved(
-        ui,
-        palette,
-        "OpenAI key",
-        key_status_text(status),
-        key_reserved,
-        |ui| {
-            // A key that cannot be read can still be removed, so the user is never stuck.
-            if matches!(status, KeyStatus::Saved | KeyStatus::Unreadable) {
-                remove = subtle_button(ui, palette, "Remove key").clicked();
-            }
-            ui.add(
-                TextEdit::singleline(&mut session.form.new_key)
-                    .password(true)
-                    .hint_text(match status {
-                        KeyStatus::Saved | KeyStatus::Unreadable => "Type to replace",
-                        _ => "sk-…",
-                    })
-                    .desired_width(195.0),
-            );
-        },
+    let can_remove = matches!(status, KeyStatus::Saved | KeyStatus::Unreadable);
+    ui.label(
+        RichText::new("OpenAI key")
+            .strong()
+            .color(palette.text_primary),
     );
+    ui.add(
+        egui::Label::new(
+            RichText::new(key_status_text(status))
+                .small()
+                .color(palette.text_secondary),
+        )
+        .wrap(),
+    );
+    ui.add_space(6.0);
+    let mut remove = false;
+    ui.horizontal(|ui| {
+        let remove_space = if can_remove { 104.0 } else { 0.0 };
+        let input_width = (ui.available_width() - remove_space).max(160.0);
+        ui.add(
+            TextEdit::singleline(&mut session.form.new_key)
+                .password(true)
+                .hint_text(if can_remove {
+                    "Type to replace"
+                } else {
+                    "sk-…"
+                })
+                .desired_width(input_width),
+        );
+        // A key that cannot be read can still be removed, so the user is never stuck.
+        if can_remove {
+            remove = subtle_button(ui, palette, "Remove key").clicked();
+        }
+    });
     if remove {
         session.remove_key(services);
     }
@@ -530,7 +526,7 @@ fn assistant_row(
         "the model loaded in the local AI app",
         |ui| {
             ComboBox::from_id_salt("assistant_model")
-                .width(220.0)
+                .width(210.0)
                 .selected_text(assistant_label(&session.form.assistant_model))
                 .show_ui(ui, |ui| {
                     for choice in choices {
@@ -561,7 +557,7 @@ fn dictionary(ui: &mut egui::Ui, palette: &Palette, session: &mut SettingsSessio
         let field = ui.add(
             TextEdit::singleline(&mut session.form.new_word)
                 .hint_text("Add a word")
-                .desired_width(ui.available_width() - 64.0),
+                .desired_width((ui.available_width() - 64.0).max(120.0)),
         );
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         add = ui.button("Add").clicked() || enter;
@@ -572,16 +568,26 @@ fn dictionary(ui: &mut egui::Ui, palette: &Palette, session: &mut SettingsSessio
     if add {
         session.form.add_word();
     }
-    let words: Vec<String> = session.form.words().to_vec();
     let mut remove = None;
-    if !words.is_empty() {
+    if !session.form.words().is_empty() {
         ui.add_space(6.0);
-        for (idx, word) in words.iter().enumerate() {
+        for (idx, word) in session.form.words().iter().enumerate() {
             if idx > 0 {
                 row_divider(ui, palette);
             }
+            let word_width = (ui.available_width() - 88.0).max(120.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(word).color(palette.text_primary));
+                ui.allocate_ui_with_layout(
+                    egui::Vec2::new(word_width, 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.set_max_width(word_width);
+                        ui.add(
+                            egui::Label::new(RichText::new(word).color(palette.text_primary))
+                                .wrap(),
+                        );
+                    },
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if subtle_button(ui, palette, "Remove").clicked() {
                         remove = Some(word.clone());
@@ -609,14 +615,22 @@ fn permissions(
         if idx > 0 {
             row_divider(ui, palette);
         }
-        let left_width = (ui.available_width() - 255.0).max(150.0);
+        let left_width = (ui.available_width() - 170.0).max(160.0);
         ui.horizontal(|ui| {
             ui.allocate_ui_with_layout(
                 egui::Vec2::new(left_width, 0.0),
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     ui.set_max_width(left_width);
-                    ui.label(RichText::new(row.name).strong().color(palette.text_primary));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(row.name).strong().color(palette.text_primary));
+                        let colour = match row.access {
+                            Access::Granted => OK_COLOUR,
+                            Access::Denied => PROBLEM_COLOUR,
+                            Access::NotAsked | Access::Unknown => palette.text_secondary,
+                        };
+                        status_pill(ui, palette, colour, row.status_text());
+                    });
                     ui.add(
                         egui::Label::new(
                             RichText::new(row.why).small().color(palette.text_secondary),
@@ -629,13 +643,6 @@ fn permissions(
                 if subtle_button(ui, palette, row.button_text()).clicked() {
                     permissions_view::open_settings(&services.permissions, row);
                 }
-                ui.add_space(6.0);
-                let colour = match row.access {
-                    Access::Granted => OK_COLOUR,
-                    Access::Denied => PROBLEM_COLOUR,
-                    Access::NotAsked | Access::Unknown => palette.text_secondary,
-                };
-                status_pill(ui, palette, colour, row.status_text());
             });
         });
     }
@@ -647,20 +654,33 @@ fn footer(
     session: &mut SettingsSession,
     services: &Services,
 ) {
+    let notice_width = (ui.available_width() - 92.0).max(120.0);
     ui.horizontal(|ui| {
-        match &session.notice {
-            Some(Notice::Saved) if !session.is_dirty() => {
-                status_pill(ui, palette, OK_COLOUR, "Saved");
-            }
-            Some(Notice::Problem(message)) => {
-                ui.label(RichText::new(message).color(PROBLEM_COLOUR));
-            }
-            _ => {
-                if let Some(problem) = session.form.address_problem() {
-                    ui.label(RichText::new(problem).color(PROBLEM_COLOUR));
+        ui.allocate_ui_with_layout(
+            egui::Vec2::new(notice_width, 0.0),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.set_max_width(notice_width);
+                match &session.notice {
+                    Some(Notice::Saved) if !session.is_dirty() => {
+                        status_pill(ui, palette, OK_COLOUR, "Saved");
+                    }
+                    Some(Notice::Problem(message)) => {
+                        ui.add(
+                            egui::Label::new(RichText::new(message).color(PROBLEM_COLOUR)).wrap(),
+                        );
+                    }
+                    _ => {
+                        if let Some(problem) = session.form.address_problem() {
+                            ui.add(
+                                egui::Label::new(RichText::new(problem).color(PROBLEM_COLOUR))
+                                    .wrap(),
+                            );
+                        }
+                    }
                 }
-            }
-        }
+            },
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let enabled = session.can_save() && session.is_dirty();
             let button = if enabled {
@@ -676,8 +696,6 @@ fn footer(
             }
         });
     });
-    // Ensure theme helpers remain referenced cleanly.
-    let _ = theme::Palette::from_ui(ui);
 }
 
 #[cfg(test)]
@@ -931,5 +949,83 @@ mod tests {
         let drawn = drawn_speech_rows(&mut session, &services);
 
         assert!(!drawn.iter().any(|t| t.contains("sk-typed")), "{drawn:?}");
+    }
+
+    fn text_rects(shape: &Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            Shape::Text(text) => out.push((
+                text.galley.text().to_string(),
+                text.galley.rect.translate(text.pos.to_vec2()),
+            )),
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| text_rects(s, out)),
+            _ => {}
+        }
+    }
+
+    fn drawn_rects_at_width(
+        width: f32,
+        session: &mut SettingsSession,
+        services: &Services,
+    ) -> Vec<(String, egui::Rect)> {
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 4_000.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| draw(ui, session, services));
+        output.textures_delta.clear();
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            text_rects(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn footer_keeps_save_button_inside_min_width_with_long_error() {
+        let (services, _probe) = test_services();
+        let mut session = SettingsSession::open(&services);
+        session.notice = Some(Notice::Problem(
+            "Couldn't save the OpenAI key to the macOS Keychain because access was denied by the user."
+                .into(),
+        ));
+
+        let rects = drawn_rects_at_width(480.0, &mut session, &services);
+        let (_, save_rect) = rects
+            .iter()
+            .find(|(t, _)| t == "Save")
+            .expect("Save button drawn");
+        assert!(
+            save_rect.right() <= 480.0,
+            "Save button pushed outside 480px viewport: {save_rect:?}"
+        );
+    }
+
+    #[test]
+    fn saved_key_and_permissions_fit_within_min_width_without_overlap() {
+        let (services, _probe) = test_services();
+        services.speech_key.save("sk-secret").unwrap();
+        let mut session = SettingsSession::open(&services);
+
+        let rects = drawn_rects_at_width(480.0, &mut session, &services);
+        for (text, rect) in &rects {
+            assert!(
+                rect.right() <= 480.0,
+                "text {text:?} overflowed 480px viewport: {rect:?}"
+            );
+        }
+        if let (Some((_, status_rect)), Some((_, button_rect))) = (
+            rects.iter().find(|(t, _)| t == "Check in System Settings"),
+            rects.iter().rfind(|(t, _)| t == "Open System Settings"),
+        ) {
+            assert!(
+                !status_rect.intersects(*button_rect),
+                "permission status pill overlapped action button: status={status_rect:?}, button={button_rect:?}"
+            );
+        }
     }
 }

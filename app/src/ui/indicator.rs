@@ -180,7 +180,11 @@ fn draw_waveform(
         // Subtle organic ripple so bars feel alive while listening.
         let phase = time * 8.0 + (i as f64) * 0.65;
         let ripple = 0.68 + 0.32 * phase.sin().abs() as f32;
-        let active_level = level.clamp(0.0, 1.0);
+        let active_level = if level.is_finite() {
+            level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let energy = (active_level * 1.15).min(1.0) * envelope * ripple;
         let idle_floor =
             0.08 * envelope * (0.7 + 0.3 * (time * 2.5 + i as f64 * 0.5).sin().abs() as f32);

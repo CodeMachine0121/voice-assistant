@@ -14,11 +14,22 @@ use voice_core::{Action, History};
 
 const COPIED_FEEDBACK: Duration = Duration::from_millis(1500);
 
+#[derive(Clone, PartialEq, Eq)]
+struct EntryKey {
+    at: chrono::DateTime<chrono::Local>,
+    action: Action,
+    result: String,
+}
+
 #[derive(Clone, Default)]
 struct HistoryUiState {
     query: String,
     filter: Option<Action>,
-    copied: Option<(usize, Instant)>,
+    copied: Option<(EntryKey, Instant)>,
+}
+
+fn state_id() -> egui::Id {
+    egui::Id::NULL.with("history_ui_state")
 }
 
 pub fn id() -> ViewportId {
@@ -57,15 +68,15 @@ fn draw(ui: &mut egui::Ui, palette: &Palette, history: &History, now: Instant) {
         return;
     }
 
-    let state_id = ui.scope_id().with("history_ui_state");
+    let state_id = state_id();
     let mut state = ui
         .ctx()
         .data_mut(|d| d.get_temp::<HistoryUiState>(state_id))
         .unwrap_or_default();
 
     // Expire copied badge after feedback duration.
-    if let Some((_, at)) = state.copied {
-        let elapsed = now.saturating_duration_since(at);
+    if let Some((_, at)) = &state.copied {
+        let elapsed = now.saturating_duration_since(*at);
         if elapsed >= COPIED_FEEDBACK {
             state.copied = None;
         } else {
@@ -74,10 +85,20 @@ fn draw(ui: &mut egui::Ui, palette: &Palette, history: &History, now: Instant) {
         }
     }
 
-    let filtered: Vec<(usize, &HistoryRow)> = all_rows
+    let normalized_query = normalize_query(&state.query);
+    let keys: Vec<EntryKey> = history
+        .entries()
         .iter()
-        .enumerate()
-        .filter(|(_, row)| matches_filter(row, state.filter, &state.query))
+        .map(|e| EntryKey {
+            at: e.at,
+            action: e.action,
+            result: e.polished.clone(),
+        })
+        .collect();
+    let filtered: Vec<(&EntryKey, &HistoryRow)> = keys
+        .iter()
+        .zip(all_rows.iter())
+        .filter(|(_, row)| matches_filter_normalized(row, state.filter, &normalized_query))
         .collect();
 
     // Top header with search bar and action filter chips.
@@ -90,14 +111,22 @@ fn draw(ui: &mut egui::Ui, palette: &Palette, history: &History, now: Instant) {
         )
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let clear_width = if state.query.is_empty() { 0.0 } else { 28.0 };
+                let clear_width = if state.query.is_empty() { 0.0 } else { 36.0 };
                 ui.add(
                     TextEdit::singleline(&mut state.query)
                         .hint_text("Search dictations…")
                         .desired_width((ui.available_width() - clear_width).max(120.0)),
                 );
-                if !state.query.is_empty() && subtle_button(ui, palette, "×").clicked() {
-                    state.query.clear();
+                if !state.query.is_empty() {
+                    let clear_btn =
+                        egui::Button::new(RichText::new("×").small().color(palette.text_primary))
+                            .fill(palette.control_bg)
+                            .stroke(Stroke::new(1.0, palette.control_border))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(Vec2::new(26.0, 26.0));
+                    if ui.add(clear_btn).on_hover_text("Clear search").clicked() {
+                        state.query.clear();
+                    }
                 }
             });
             ui.add_space(8.0);
@@ -134,12 +163,11 @@ fn draw(ui: &mut egui::Ui, palette: &Palette, history: &History, now: Instant) {
                 Frame::NONE
                     .inner_margin(Margin::symmetric(18, 14))
                     .show(ui, |ui| {
-                        for (pos, (original_idx, row)) in filtered.iter().enumerate() {
-                            let is_copied =
-                                state.copied.is_some_and(|(idx, _)| idx == *original_idx);
+                        for (pos, (key, row)) in filtered.iter().enumerate() {
+                            let is_copied = state.copied.as_ref().is_some_and(|(k, _)| k == *key);
                             if entry_card(ui, palette, row, is_copied) {
                                 ui.ctx().copy_text(row.result.clone());
-                                state.copied = Some((*original_idx, now));
+                                state.copied = Some(((*key).clone(), now));
                                 ui.ctx().request_repaint_after(COPIED_FEEDBACK);
                             }
                             if pos + 1 < filtered.len() {
@@ -233,87 +261,99 @@ fn entry_card(ui: &mut egui::Ui, palette: &Palette, row: &HistoryRow, copied: bo
 }
 
 fn empty_state(ui: &mut egui::Ui, palette: &Palette) {
-    ui.centered_and_justified(|ui| {
-        ui.vertical_centered(|ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
-            let painter = ui.painter();
-            painter.circle_filled(rect.center(), 24.0, palette.card);
-            painter.circle_stroke(rect.center(), 24.0, Stroke::new(1.0, palette.card_border));
-            // Simple vector microphone capsule.
-            let c = rect.center();
-            let capsule =
-                egui::Rect::from_center_size(egui::pos2(c.x, c.y - 3.0), Vec2::new(8.0, 14.0));
-            painter.rect_filled(capsule, CornerRadius::same(4), palette.text_secondary);
-            painter.line_segment(
-                [egui::pos2(c.x, c.y + 7.0), egui::pos2(c.x, c.y + 11.0)],
-                Stroke::new(1.5, palette.text_secondary),
-            );
-            painter.line_segment(
-                [
-                    egui::pos2(c.x - 5.0, c.y + 11.0),
-                    egui::pos2(c.x + 5.0, c.y + 11.0),
-                ],
-                Stroke::new(1.5, palette.text_secondary),
-            );
+    let top_pad = ((ui.available_height() - 110.0) * 0.44).max(24.0);
+    ui.vertical_centered(|ui| {
+        ui.add_space(top_pad);
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
+        let painter = ui.painter();
+        painter.circle_filled(rect.center(), 24.0, palette.card);
+        painter.circle_stroke(rect.center(), 24.0, Stroke::new(1.0, palette.card_border));
+        // Simple vector microphone capsule.
+        let c = rect.center();
+        let capsule =
+            egui::Rect::from_center_size(egui::pos2(c.x, c.y - 3.0), Vec2::new(8.0, 14.0));
+        painter.rect_filled(capsule, CornerRadius::same(4), palette.text_secondary);
+        painter.line_segment(
+            [egui::pos2(c.x, c.y + 7.0), egui::pos2(c.x, c.y + 11.0)],
+            Stroke::new(1.5, palette.text_secondary),
+        );
+        painter.line_segment(
+            [
+                egui::pos2(c.x - 5.0, c.y + 11.0),
+                egui::pos2(c.x + 5.0, c.y + 11.0),
+            ],
+            Stroke::new(1.5, palette.text_secondary),
+        );
 
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new(EMPTY_TEXT)
-                    .size(15.0)
-                    .strong()
-                    .color(palette.text_primary),
-            );
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("Hold Right ⌘ anywhere to start dictating.")
-                    .small()
-                    .color(palette.text_secondary),
-            );
-        });
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new(EMPTY_TEXT)
+                .size(15.0)
+                .strong()
+                .color(palette.text_primary),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Hold Right ⌘ anywhere to start dictating.")
+                .small()
+                .color(palette.text_secondary),
+        );
     });
 }
 
 fn no_matches_state(ui: &mut egui::Ui, palette: &Palette, state: &mut HistoryUiState) {
-    ui.centered_and_justified(|ui| {
-        ui.vertical_centered(|ui| {
-            ui.label(
-                RichText::new("No matching dictations.")
-                    .size(14.5)
-                    .strong()
-                    .color(palette.text_primary),
-            );
-            ui.add_space(8.0);
-            if subtle_button(ui, palette, "Clear filters").clicked() {
-                state.query.clear();
-                state.filter = None;
-            }
-        });
+    let top_pad = ((ui.available_height() - 64.0) * 0.44).max(24.0);
+    ui.vertical_centered(|ui| {
+        ui.add_space(top_pad);
+        ui.label(
+            RichText::new("No matching dictations.")
+                .size(14.5)
+                .strong()
+                .color(palette.text_primary),
+        );
+        ui.add_space(8.0);
+        if subtle_button(ui, palette, "Clear filters").clicked() {
+            state.query.clear();
+            state.filter = None;
+        }
     });
 }
 
-fn matches_filter(row: &HistoryRow, filter: Option<Action>, query: &str) -> bool {
+fn normalize_query(query: &str) -> String {
+    query.trim().to_lowercase()
+}
+
+fn matches_filter_normalized(
+    row: &HistoryRow,
+    filter: Option<Action>,
+    normalized_query: &str,
+) -> bool {
     if let Some(action) = filter {
         if row.action != action {
             return false;
         }
     }
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
+    if normalized_query.is_empty() {
         return true;
     }
-    row.result.to_lowercase().contains(&q)
+    row.result.to_lowercase().contains(normalized_query)
         || row
             .instruction
             .as_ref()
-            .is_some_and(|s| s.to_lowercase().contains(&q))
+            .is_some_and(|s| s.to_lowercase().contains(normalized_query))
         || row
             .original
             .as_ref()
-            .is_some_and(|s| s.to_lowercase().contains(&q))
+            .is_some_and(|s| s.to_lowercase().contains(normalized_query))
         || row
             .heard
             .as_ref()
-            .is_some_and(|s| s.to_lowercase().contains(&q))
+            .is_some_and(|s| s.to_lowercase().contains(normalized_query))
+}
+
+#[cfg(test)]
+fn matches_filter(row: &HistoryRow, filter: Option<Action>, query: &str) -> bool {
+    matches_filter_normalized(row, filter, &normalize_query(query))
 }
 
 #[cfg(test)]
@@ -340,5 +380,170 @@ mod tests {
         assert!(!matches_filter(&row, Some(Action::EditSelection), "world"));
         assert!(matches_filter(&row, None, "UM HELLO"));
         assert!(!matches_filter(&row, None, "unrelated"));
+    }
+
+    fn text_rects(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::epaint::Shape::Text(t) => {
+                out.push((
+                    t.galley.text().to_string(),
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                ));
+            }
+            egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|s| text_rects(s, out)),
+            _ => {}
+        }
+    }
+
+    fn run_history_frame(
+        ctx: &egui::Context,
+        size: Vec2,
+        history: &History,
+        now: Instant,
+    ) -> Vec<(String, egui::Rect)> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let palette = Palette::from_ui(ui);
+            egui::CentralPanel::default()
+                .frame(Frame::NONE.fill(palette.canvas))
+                .show(ui, |ui| draw(ui, &palette, history, now));
+        });
+        output.textures_delta.clear();
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            text_rects(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn empty_state_is_vertically_centered() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let rects = run_history_frame(
+            &ctx,
+            Vec2::new(560.0, 620.0),
+            &History::default(),
+            Instant::now(),
+        );
+        let (_, rect) = rects
+            .iter()
+            .find(|(t, _)| t == EMPTY_TEXT)
+            .expect("empty text drawn");
+        assert!(
+            rect.top() > 150.0 && rect.bottom() < 470.0,
+            "expected vertically centered empty state, got {rect:?}"
+        );
+    }
+
+    #[test]
+    fn search_clear_button_stays_within_min_window_width() {
+        use chrono::TimeZone;
+        use voice_core::HistoryEntry;
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                state_id(),
+                HistoryUiState {
+                    query: "hello".into(),
+                    filter: None,
+                    copied: None,
+                },
+            );
+        });
+        let history = History::from(vec![HistoryEntry {
+            at: chrono::Local
+                .with_ymd_and_hms(2026, 12, 2, 9, 0, 0)
+                .unwrap(),
+            action: Action::Dictate,
+            raw: "hello".into(),
+            original: None,
+            polished: "Hello.".into(),
+        }]);
+        let rects = run_history_frame(&ctx, Vec2::new(400.0, 400.0), &history, Instant::now());
+        let (_, clear_rect) = rects
+            .iter()
+            .find(|(t, _)| t == "×")
+            .expect("clear button drawn");
+        assert!(
+            clear_rect.right() <= 400.0,
+            "clear button overflowed min viewport width: {clear_rect:?}"
+        );
+    }
+
+    #[test]
+    fn copied_badge_follows_entry_identity_when_new_entry_arrives() {
+        use chrono::TimeZone;
+        use voice_core::HistoryEntry;
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let now = Instant::now();
+        let older = HistoryEntry {
+            at: chrono::Local
+                .with_ymd_and_hms(2026, 12, 2, 9, 0, 0)
+                .unwrap(),
+            action: Action::Dictate,
+            raw: "first".into(),
+            original: None,
+            polished: "First entry.".into(),
+        };
+        let newer = HistoryEntry {
+            at: chrono::Local
+                .with_ymd_and_hms(2026, 12, 2, 9, 1, 0)
+                .unwrap(),
+            action: Action::Dictate,
+            raw: "second".into(),
+            original: None,
+            polished: "Second entry.".into(),
+        };
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                state_id(),
+                HistoryUiState {
+                    query: String::new(),
+                    filter: None,
+                    copied: Some((
+                        EntryKey {
+                            at: older.at,
+                            action: older.action,
+                            result: older.polished.clone(),
+                        },
+                        now,
+                    )),
+                },
+            );
+        });
+        // Newest-first: `newer` is at index 0, `older` shifted to index 1.
+        let history = History::from(vec![newer, older]);
+        let rects = run_history_frame(
+            &ctx,
+            Vec2::new(560.0, 620.0),
+            &history,
+            now + Duration::from_millis(200),
+        );
+        let (_, copied_rect) = rects
+            .iter()
+            .find(|(t, _)| t == "Copied")
+            .expect("Copied badge drawn");
+        let (_, newer_rect) = rects
+            .iter()
+            .find(|(t, _)| t == "Second entry.")
+            .expect("newer entry drawn");
+        let (_, older_rect) = rects
+            .iter()
+            .find(|(t, _)| t == "First entry.")
+            .expect("older entry drawn");
+        // The "Copied" badge belongs to `older`, so it appears below `newer`'s body
+        // and above `older`'s body.
+        assert!(
+            copied_rect.top() > newer_rect.bottom() && copied_rect.bottom() < older_rect.top(),
+            "Copied badge shifted to wrong entry: copied={copied_rect:?}, newer={newer_rect:?}, older={older_rect:?}"
+        );
     }
 }

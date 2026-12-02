@@ -91,11 +91,11 @@ impl Palette {
                 colour.b().saturating_add(45),
             )
         } else {
-            // Slightly deepen for contrast on light surfaces.
+            // Deepen enough for crisp contrast on light tinted surfaces.
             Color32::from_rgb(
-                ((colour.r() as u16 * 78) / 100) as u8,
-                ((colour.g() as u16 * 78) / 100) as u8,
-                ((colour.b() as u16 * 78) / 100) as u8,
+                ((colour.r() as u16 * 64) / 100) as u8,
+                ((colour.g() as u16 * 64) / 100) as u8,
+                ((colour.b() as u16 * 64) / 100) as u8,
             )
         }
     }
@@ -140,7 +140,6 @@ fn configure_style(style: &mut egui::Style, dark_mode: bool) {
     v.window_fill = palette.card;
     v.extreme_bg_color = palette.control_bg;
     v.faint_bg_color = palette.inset;
-    v.override_text_color = Some(palette.text_primary);
     v.selection.bg_fill = palette.accent;
     v.selection.stroke = Stroke::new(1.0, palette.on_accent);
 
@@ -249,17 +248,15 @@ pub fn toggle_switch(ui: &mut egui::Ui, palette: &Palette, on: &mut bool) -> Res
         *on = !*on;
         response.mark_changed();
     }
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, ui.is_enabled(), *on, ""));
     if ui.is_rect_visible(rect) {
         let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
         let radius = rect.height() / 2.0;
-        let bg = if *on {
-            palette.accent
-        } else {
-            palette.control_border
-        };
+        let bg = palette.control_border.lerp_to_gamma(palette.accent, how_on);
         let painter = ui.painter();
         painter.rect_filled(rect, CornerRadius::same(radius as u8), bg);
-        if response.hovered() {
+        if response.hovered() || response.has_focus() {
             painter.rect_stroke(
                 rect,
                 CornerRadius::same(radius as u8),
@@ -309,4 +306,69 @@ pub fn left_accent_bar(painter: &egui::Painter, rect: Rect, colour: Color32) {
         egui::pos2(rect.left() + 2.5, rect.bottom() - 2.0),
     );
     painter.rect_filled(bar, CornerRadius::same(2), colour);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::epaint::Shape;
+
+    fn text_colours(shape: &Shape, out: &mut Vec<(String, Color32)>) {
+        match shape {
+            Shape::Text(t) => {
+                let colour = t
+                    .galley
+                    .job
+                    .sections
+                    .first()
+                    .map(|s| s.format.color)
+                    .filter(|c| *c != Color32::PLACEHOLDER)
+                    .unwrap_or(t.fallback_color);
+                out.push((t.galley.text().to_string(), colour));
+            }
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| text_colours(s, out)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn selected_item_uses_on_accent_text_in_light_mode() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        ctx.set_theme(egui::Theme::Light);
+
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut value = 1;
+            ui.selectable_value(&mut value, 1, "OpenAI");
+        });
+        output.textures_delta.clear();
+
+        let mut drawn = Vec::new();
+        for clipped in &output.shapes {
+            text_colours(&clipped.shape, &mut drawn);
+        }
+        let palette = Palette::for_mode(false);
+        assert!(
+            drawn
+                .iter()
+                .any(|(text, colour)| text == "OpenAI" && *colour == palette.on_accent),
+            "expected white text on blue selection in light mode: {drawn:?}"
+        );
+    }
+
+    #[test]
+    fn toggle_switch_renders_without_panicking_in_both_modes() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            ctx.set_theme(theme);
+            let mut on = true;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let palette = Palette::from_ui(ui);
+                toggle_switch(ui, &palette, &mut on);
+            });
+            output.textures_delta.clear();
+            assert!(!output.shapes.is_empty());
+        }
+    }
 }
