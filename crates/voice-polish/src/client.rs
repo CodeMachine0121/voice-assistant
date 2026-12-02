@@ -224,12 +224,12 @@ mod tests {
     }
 
     #[test]
-    fn edit_request_carries_instruction_and_selection() {
+    fn ask_ai_with_selection_carries_instruction_and_selection() {
         let fake = serve(200, chat("We have a meeting tomorrow."), Duration::ZERO);
         let out = polisher(&fake).polish(
-            &WritingTask::EditSelection {
+            &WritingTask::AskAi {
                 instruction: "translate to English",
-                selection: "我們明天開會",
+                selection: Some("我們明天開會"),
             },
             &no_dict(),
         );
@@ -241,6 +241,27 @@ mod tests {
     }
 
     #[test]
+    fn ask_ai_without_selection_carries_instruction_only_and_strips_echoed_instruction() {
+        let fake = serve(
+            200,
+            chat("<instruction>幫我寫一句早安</instruction>\n早安，祝你今天順心！"),
+            Duration::ZERO,
+        );
+        let out = polisher(&fake).polish(
+            &WritingTask::AskAi {
+                instruction: "幫我寫一句早安",
+                selection: None,
+            },
+            &no_dict(),
+        );
+        assert_eq!(out, Ok("早安，祝你今天順心！".to_string()));
+        assert_eq!(
+            sent_messages(&fake).last().expect("last")["content"],
+            "<instruction>幫我寫一句早安</instruction>"
+        );
+    }
+
+    #[test]
     fn edit_answer_loses_echoed_tags() {
         let fake = serve(
             200,
@@ -248,9 +269,9 @@ mod tests {
             Duration::ZERO,
         );
         let out = polisher(&fake).polish(
-            &WritingTask::EditSelection {
+            &WritingTask::AskAi {
                 instruction: "translate to English",
-                selection: "我們明天開會",
+                selection: Some("我們明天開會"),
             },
             &no_dict(),
         );
@@ -278,9 +299,9 @@ mod tests {
             Duration::ZERO,
         );
         let out = polisher(&fake).polish(
-            &WritingTask::EditSelection {
+            &WritingTask::AskAi {
                 instruction: "shorten",
-                selection: "long text",
+                selection: Some("long text"),
             },
             &no_dict(),
         );

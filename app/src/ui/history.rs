@@ -377,7 +377,7 @@ mod tests {
         let row = sample_row(Action::Dictate, "Hello World", Some("um hello world"));
         assert!(matches_filter(&row, None, ""));
         assert!(matches_filter(&row, Some(Action::Dictate), "world"));
-        assert!(!matches_filter(&row, Some(Action::EditSelection), "world"));
+        assert!(!matches_filter(&row, Some(Action::AskAi), "world"));
         assert!(matches_filter(&row, None, "UM HELLO"));
         assert!(!matches_filter(&row, None, "unrelated"));
     }

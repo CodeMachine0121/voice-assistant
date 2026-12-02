@@ -104,7 +104,7 @@ impl SessionController {
 mod tests {
     use super::*;
     use std::time::Duration;
-    use Action::{Dictate, DictateInEnglish, EditSelection};
+    use Action::{AskAi, Dictate, DictateInEnglish};
     use ControllerEvent::{ProcessingFinished, RecordingFailed, Shortcut, Tick};
     use ShortcutEvent::{ActionTapped, EscapePressed};
 
@@ -163,7 +163,7 @@ mod tests {
         let mut c = started(Dictate, t0);
 
         assert_eq!(c.handle(tap(DictateInEnglish), t0 + ms(1000)), None);
-        assert_eq!(c.handle(tap(EditSelection), t0 + ms(1100)), None);
+        assert_eq!(c.handle(tap(AskAi), t0 + ms(1100)), None);
         assert!(c.is_listening());
         assert_eq!(
             c.handle(tap(Dictate), t0 + ms(1200)),
@@ -194,12 +194,9 @@ mod tests {
     #[test]
     fn stopping_just_under_half_a_second_is_discarded() {
         let t0 = Instant::now();
-        let mut c = started(EditSelection, t0);
+        let mut c = started(AskAi, t0);
 
-        assert_eq!(
-            c.handle(tap(EditSelection), t0 + ms(499)),
-            Some(Command::Discard)
-        );
+        assert_eq!(c.handle(tap(AskAi), t0 + ms(499)), Some(Command::Discard));
     }
 
     #[test]
@@ -266,8 +263,8 @@ mod tests {
         c.handle(ProcessingFinished, t0 + ms(5000));
 
         assert_eq!(
-            c.handle(tap(EditSelection), t0 + ms(5100)),
-            Some(Command::StartRecording(EditSelection))
+            c.handle(tap(AskAi), t0 + ms(5100)),
+            Some(Command::StartRecording(AskAi))
         );
     }
 
@@ -301,14 +298,14 @@ mod tests {
     #[test]
     fn a_failed_start_returns_to_idle_without_a_command() {
         let t0 = Instant::now();
-        let mut c = started(EditSelection, t0);
+        let mut c = started(AskAi, t0);
 
         assert_eq!(c.handle(RecordingFailed, t0), None);
         assert!(!c.is_listening());
         assert_eq!(c.handle(Tick, t0 + MAX_DICTATION), None);
         assert_eq!(
-            c.handle(tap(EditSelection), t0 + ms(4000)),
-            Some(Command::StartRecording(EditSelection)),
+            c.handle(tap(AskAi), t0 + ms(4000)),
+            Some(Command::StartRecording(AskAi)),
             "a new attempt is allowed"
         );
     }
@@ -346,7 +343,7 @@ mod tests {
         assert!(!c.is_listening(), "processing");
 
         c.handle(ProcessingFinished, t0 + ms(4000));
-        c.handle(tap(EditSelection), t0 + ms(5000));
+        c.handle(tap(AskAi), t0 + ms(5000));
         assert!(c.is_listening(), "listening again");
 
         c.handle(Shortcut(EscapePressed), t0 + ms(6000));

@@ -198,10 +198,10 @@ mod tests {
         speech, FakeInserter, FakePolisher, FakeSelectionReader, FakeStore, FakeTranscriber,
     };
     use crate::rules::MAX_SELECTION_CHARS;
-    use crate::{History, PolishError, Recording, TranscribeError};
+    use crate::{History, PolishError, Recording, TaskResult, TranscribeError};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
-    use Action::{Dictate, DictateInEnglish, EditSelection};
+    use Action::{AskAi, Dictate, DictateInEnglish};
     use ShortcutEvent::{ActionTapped, EscapePressed};
 
     const WAIT: Duration = Duration::from_secs(5);
@@ -424,38 +424,75 @@ mod tests {
     }
 
     #[test]
-    fn edit_selection_reads_the_selection_before_listening_and_replaces_it() {
+    fn ask_ai_with_selection_reads_it_before_listening_and_returns_task_result() {
         let rig = Rig::new(Options {
             transcriber: FakeTranscriber::new(Ok("translate to English")),
             answer: Ok("We have a meeting tomorrow."),
             ..Options::default()
         });
 
-        assert_eq!(rig.run(EditSelection), Status::Done);
+        assert_eq!(
+            rig.run(AskAi),
+            Status::TaskCompleted(TaskResult {
+                action: AskAi,
+                instruction: "translate to English".into(),
+                selection: Some("我們明天開會".into()),
+                result: "We have a meeting tomorrow.".into(),
+            })
+        );
 
         assert_eq!(rig.selection.calls(), 1);
-        assert_eq!(rig.inserter.inserted(), ["We have a meeting tomorrow."]);
+        assert!(rig.inserter.inserted().is_empty());
         let entry = rig.store.saved()[0].entries()[0].clone();
-        assert_eq!(entry.action, EditSelection);
+        assert_eq!(entry.action, AskAi);
         assert_eq!(entry.raw, "translate to English");
         assert_eq!(entry.original.as_deref(), Some("我們明天開會"));
     }
 
     #[test]
-    fn nothing_selected_does_not_start_listening() {
+    fn ask_ai_without_selection_starts_listening_and_returns_task_result() {
         let rig = Rig::new(Options {
+            transcriber: FakeTranscriber::new(Ok("幫我寫一段請假訊息")),
+            answer: Ok("今日身體不適請假一天。"),
             selection: FakeSelectionReader::new(Ok(None)),
             ..Options::default()
         });
 
-        rig.tap(EditSelection);
+        assert_eq!(
+            rig.run(AskAi),
+            Status::TaskCompleted(TaskResult {
+                action: AskAi,
+                instruction: "幫我寫一段請假訊息".into(),
+                selection: None,
+                result: "今日身體不適請假一天。".into(),
+            })
+        );
 
-        assert_eq!(rig.next_raw(), Status::Problem(Problem::NoSelection));
-        hold(TICK_INTERVAL * 3);
-        let (rest, _, recorder) = rig.shut_down();
-        assert!(rest.is_empty(), "never listened: {rest:?}");
-        let log = recorder.lock().unwrap();
-        assert_eq!((log.starts, log.stops, log.cancels), (0, 0, 0));
+        assert!(rig.inserter.inserted().is_empty());
+        let entry = rig.store.saved()[0].entries()[0].clone();
+        assert_eq!(entry.action, AskAi);
+        assert_eq!(entry.original, None);
+    }
+
+    #[test]
+    fn missing_accessibility_still_runs_ask_ai_without_selection() {
+        let rig = Rig::new(Options {
+            transcriber: FakeTranscriber::new(Ok("幫我寫一句早安")),
+            answer: Ok("早安，祝你今天順心！"),
+            selection: FakeSelectionReader::new(Err(Problem::AccessibilityPermission)),
+            ..Options::default()
+        });
+
+        assert_eq!(
+            rig.run(AskAi),
+            Status::TaskCompleted(TaskResult {
+                action: AskAi,
+                instruction: "幫我寫一句早安".into(),
+                selection: None,
+                result: "早安，祝你今天順心！".into(),
+            })
+        );
+        assert!(rig.inserter.inserted().is_empty());
     }
 
     #[test]
@@ -466,7 +503,7 @@ mod tests {
             ..Options::default()
         });
 
-        rig.tap(EditSelection);
+        rig.tap(AskAi);
 
         assert_eq!(rig.next_raw(), Status::Problem(Problem::SelectionTooLong));
         assert_eq!(rig.log(|l| l.starts), 0);
@@ -476,13 +513,14 @@ mod tests {
 
     #[test]
     fn after_a_refused_start_a_new_attempt_is_allowed() {
+        let too_long = "a".repeat(MAX_SELECTION_CHARS + 1);
         let rig = Rig::new(Options {
-            selection: FakeSelectionReader::new(Ok(None)),
+            selection: FakeSelectionReader::new(Ok(Some(&too_long))),
             ..Options::default()
         });
 
-        rig.tap(EditSelection);
-        assert_eq!(rig.next_raw(), Status::Problem(Problem::NoSelection));
+        rig.tap(AskAi);
+        assert_eq!(rig.next_raw(), Status::Problem(Problem::SelectionTooLong));
 
         assert_eq!(rig.run(Dictate), Status::Done);
     }
@@ -582,8 +620,8 @@ mod tests {
             ..Options::default()
         });
 
-        rig.tap(EditSelection);
-        rig.expect_listening(EditSelection);
+        rig.tap(AskAi);
+        rig.expect_listening(AskAi);
         rig.escape();
 
         assert_eq!(rig.next_status(), Status::Cancelled);
@@ -609,7 +647,7 @@ mod tests {
             rig.next_status(),
             Status::Problem(Problem::MicrophonePermission)
         );
-        rig.tap(EditSelection);
+        rig.tap(AskAi);
         assert_eq!(
             rig.next_status(),
             Status::Problem(Problem::MicrophonePermission)
@@ -656,7 +694,7 @@ mod tests {
         hold(Duration::from_millis(550));
         rig.tap(Dictate);
         assert_eq!(rig.next_status(), Status::Working(Dictate));
-        rig.tap(EditSelection);
+        rig.tap(AskAi);
         rig.tap(Dictate);
         assert_eq!(rig.next_status(), Status::Done);
         hold(Duration::from_millis(250));

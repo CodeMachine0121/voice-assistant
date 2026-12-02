@@ -19,7 +19,7 @@ pub struct TrayAppearance {
 
 pub fn tray_appearance(status: &Status) -> TrayAppearance {
     let (state, title, rgb): (String, &str, [u8; 3]) = match status {
-        Status::Idle => ("idle".into(), "", [140, 140, 146]),
+        Status::Idle | Status::TaskCompleted(_) => ("idle".into(), "", [140, 140, 146]),
         Status::Listening { action, .. } => (
             format!("listening ({})", action.label()),
             "Listening",
@@ -191,9 +191,16 @@ mod tests {
         assert_eq!(tray_appearance(&Status::Idle).title, "");
         assert_eq!(tray_appearance(&listening(0.0)).title, "Listening");
         assert_eq!(
-            tray_appearance(&Status::Working(Action::EditSelection)).title,
+            tray_appearance(&Status::Working(Action::AskAi)).title,
             "Working"
         );
+        let completed = Status::TaskCompleted(voice_core::TaskResult {
+            action: Action::AskAi,
+            instruction: "hi".into(),
+            selection: None,
+            result: "Hello.".into(),
+        });
+        assert_eq!(tray_appearance(&completed), tray_appearance(&Status::Idle));
         assert_eq!(tray_appearance(&Status::Done).title, "Done");
         assert_eq!(tray_appearance(&Status::Cancelled).title, "Cancelled");
     }

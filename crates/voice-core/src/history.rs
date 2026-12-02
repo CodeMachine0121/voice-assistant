@@ -145,21 +145,40 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_entry_keeps_action_instruction_original_and_result() {
-        let edit = HistoryEntry {
-            action: Action::EditSelection,
+    fn an_ask_ai_entry_keeps_action_instruction_original_and_result() {
+        let ask = HistoryEntry {
+            action: Action::AskAi,
             raw: "translate to English".into(),
             original: Some("我們明天開會".into()),
             polished: "We have a meeting tomorrow.".into(),
             ..entry(1)
         };
 
-        let json = serde_json::to_value(&edit).unwrap();
+        let json = serde_json::to_value(&ask).unwrap();
         let back: HistoryEntry = serde_json::from_value(json.clone()).unwrap();
 
-        assert_eq!(json["action"], "EditSelection");
+        assert_eq!(json["action"], "AskAi");
         assert_eq!(json["original"], "我們明天開會");
-        assert_eq!(back, edit);
+        assert_eq!(back, ask);
+    }
+
+    #[test]
+    fn legacy_edit_selection_entries_deserialize_as_ask_ai() {
+        let legacy = serde_json::json!({
+            "at": "2026-11-22T09:05:00+08:00",
+            "action": "EditSelection",
+            "raw": "翻成英文",
+            "original": "我們明天開會",
+            "polished": "We have a meeting tomorrow."
+        });
+
+        let loaded: HistoryEntry = serde_json::from_value(legacy).unwrap();
+
+        assert_eq!(loaded.action, Action::AskAi);
+        assert_eq!(loaded.action.label(), "Ask AI");
+        assert_eq!(loaded.raw, "翻成英文");
+        assert_eq!(loaded.original.as_deref(), Some("我們明天開會"));
+        assert_eq!(loaded.polished, "We have a meeting tomorrow.");
     }
 
     #[test]

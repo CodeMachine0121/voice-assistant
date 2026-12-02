@@ -46,7 +46,7 @@ pub fn working_text(action: Action) -> &'static str {
     match action {
         Action::Dictate => "Dictating…",
         Action::DictateInEnglish => "Translating…",
-        Action::EditSelection => "Editing…",
+        Action::AskAi => "Asking AI…",
     }
 }
 
@@ -55,7 +55,9 @@ pub fn display_duration(status: &Status) -> Option<Duration> {
     match status {
         Status::Done | Status::Cancelled => Some(SHORT_MESSAGE),
         Status::Problem(_) => Some(PROBLEM_MESSAGE),
-        Status::Idle | Status::Listening { .. } | Status::Working(_) => None,
+        Status::Idle | Status::Listening { .. } | Status::Working(_) | Status::TaskCompleted(_) => {
+            None
+        }
     }
 }
 
@@ -70,7 +72,7 @@ pub fn indicator_view(status: &Status, listening_for: Duration) -> Option<Indica
         elapsed: None,
     };
     Some(match status {
-        Status::Idle => return None,
+        Status::Idle | Status::TaskCompleted(_) => return None,
         Status::Listening { action, level } => IndicatorView {
             kind: IndicatorKind::Listening,
             text: String::new(),
@@ -202,7 +204,7 @@ mod tests {
         let chip = |a: Action| view_of(&listening(a, 0.0)).action.unwrap().label();
         assert_eq!(chip(Action::Dictate), "Dictate");
         assert_eq!(chip(Action::DictateInEnglish), "English");
-        assert_eq!(chip(Action::EditSelection), "Edit");
+        assert_eq!(chip(Action::AskAi), "Ask AI");
     }
 
     #[test]
@@ -229,12 +231,24 @@ mod tests {
         let text = |a| view_of(&Status::Working(a)).text;
         assert_eq!(text(Action::Dictate), "Dictating…");
         assert_eq!(text(Action::DictateInEnglish), "Translating…");
-        assert_eq!(text(Action::EditSelection), "Editing…");
+        assert_eq!(text(Action::AskAi), "Asking AI…");
         let view = view_of(&Status::Working(Action::Dictate));
         assert_eq!(view.kind, IndicatorKind::Working);
         assert_eq!(view.level, 0.0);
         assert_eq!(view.elapsed, None);
         assert_eq!(view.action, None);
+    }
+
+    #[test]
+    fn task_completed_hides_the_indicator_immediately() {
+        let completed = Status::TaskCompleted(voice_core::TaskResult {
+            action: Action::AskAi,
+            instruction: "翻成英文".into(),
+            selection: Some("早安".into()),
+            result: "Good morning.".into(),
+        });
+        assert_eq!(indicator_view(&completed, Duration::ZERO), None);
+        assert_eq!(display_duration(&completed), None);
     }
 
     #[test]
@@ -387,9 +401,9 @@ mod tests {
     fn a_new_dictation_right_after_idle_starts_at_zero() {
         let t0 = Instant::now();
         let mut state = IndicatorState::new(t0);
-        state.set_status(listening(Action::EditSelection, 0.2), t0);
+        state.set_status(listening(Action::AskAi, 0.2), t0);
         state.set_status(Status::Idle, t0 + secs(30));
-        state.set_status(listening(Action::EditSelection, 0.2), t0 + secs(40));
+        state.set_status(listening(Action::AskAi, 0.2), t0 + secs(40));
         assert_eq!(
             state.view(t0 + secs(40)).unwrap().elapsed.as_deref(),
             Some("0:00")

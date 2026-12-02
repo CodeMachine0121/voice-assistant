@@ -174,7 +174,7 @@ pub fn writing_use(action: Action, cleanup_enabled: bool) -> &'static str {
         Action::Dictate if cleanup_enabled => "cleans up the words (AI cleanup is on)",
         Action::Dictate => "not used while AI cleanup is off",
         Action::DictateInEnglish => "translates the words into English",
-        Action::EditSelection => "applies your spoken instruction to the selected text",
+        Action::AskAi => "runs your spoken AI task with or without selected text",
     }
 }
 
@@ -223,7 +223,7 @@ mod tests {
             [
                 "cleans up the words (AI cleanup is on)",
                 "translates the words into English",
-                "applies your spoken instruction to the selected text",
+                "runs your spoken AI task with or without selected text",
             ]
         );
     }
@@ -239,8 +239,8 @@ mod tests {
             writing_use(Action::DictateInEnglish, true)
         );
         assert_eq!(
-            writing_use(Action::EditSelection, false),
-            writing_use(Action::EditSelection, true)
+            writing_use(Action::AskAi, false),
+            writing_use(Action::AskAi, true)
         );
     }
 

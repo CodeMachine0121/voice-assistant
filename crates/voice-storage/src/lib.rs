@@ -402,19 +402,26 @@ mod tests {
     }
 
     #[test]
-    fn edit_entries_keep_their_original_across_a_restart() {
+    fn ask_ai_entries_keep_their_optional_original_across_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let mut history = History::default();
         history.record(HistoryEntry {
-            action: Action::EditSelection,
+            action: Action::AskAi,
             raw: "translate to English".into(),
             original: Some("我們明天開會".into()),
             polished: "We have a meeting tomorrow.".into(),
             ..entry(1)
         });
         history.record(HistoryEntry {
-            action: Action::DictateInEnglish,
+            action: Action::AskAi,
+            raw: "幫我寫一段請假訊息".into(),
+            original: None,
+            polished: "今日請假一天。".into(),
             ..entry(2)
+        });
+        history.record(HistoryEntry {
+            action: Action::DictateInEnglish,
+            ..entry(3)
         });
         JsonHistoryStore::new(dir.path().into())
             .save(&history)
@@ -422,8 +429,33 @@ mod tests {
         let loaded = JsonHistoryStore::new(dir.path().into()).load();
         assert_eq!(loaded, history);
         assert_eq!(loaded.entries()[0].action, Action::DictateInEnglish);
+        assert_eq!(loaded.entries()[1].action, Action::AskAi);
+        assert_eq!(loaded.entries()[1].original, None);
         assert_eq!(
-            loaded.entries()[1].original.as_deref(),
+            loaded.entries()[2].original.as_deref(),
+            Some("我們明天開會")
+        );
+    }
+
+    #[test]
+    fn legacy_edit_selection_history_file_loads_as_ask_ai() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = r#"[{
+            "at": "2026-11-22T09:05:00+08:00",
+            "action": "EditSelection",
+            "raw": "翻成英文",
+            "original": "我們明天開會",
+            "polished": "We have a meeting tomorrow."
+        }]"#;
+        std::fs::write(dir.path().join("history.json"), legacy).unwrap();
+
+        let loaded = JsonHistoryStore::new(dir.path().into()).load();
+
+        assert_eq!(loaded.entries().len(), 1);
+        assert_eq!(loaded.entries()[0].action, Action::AskAi);
+        assert_eq!(loaded.entries()[0].action.label(), "Ask AI");
+        assert_eq!(
+            loaded.entries()[0].original.as_deref(),
             Some("我們明天開會")
         );
     }

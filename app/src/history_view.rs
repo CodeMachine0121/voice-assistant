@@ -43,19 +43,19 @@ pub fn rows(history: &History) -> Vec<HistoryRow> {
         .entries()
         .iter()
         .map(|e| {
-            let edit = e.action == Action::EditSelection;
+            let ask_ai = e.action == Action::AskAi;
             HistoryRow {
                 time: format_time(&e.at),
                 action: e.action,
                 chip: e.action.label(),
                 result: e.polished.clone(),
-                instruction: edit.then(|| e.raw.clone()),
+                instruction: ask_ai.then(|| e.raw.clone()),
                 original: e
                     .original
                     .as_ref()
-                    .filter(|_| edit)
+                    .filter(|_| ask_ai)
                     .map(|o| truncate(o, ORIGINAL_PREVIEW_CHARS)),
-                heard: (!edit && e.raw.trim() != e.polished.trim()).then(|| e.raw.clone()),
+                heard: (!ask_ai && e.raw.trim() != e.polished.trim()).then(|| e.raw.clone()),
             }
         })
         .collect()
@@ -77,10 +77,10 @@ mod tests {
         }
     }
 
-    fn edit(instruction: &str, original: &str, result: &str) -> HistoryEntry {
+    fn ask_ai(instruction: &str, original: Option<&str>, result: &str) -> HistoryEntry {
         HistoryEntry {
-            action: Action::EditSelection,
-            original: Some(original.into()),
+            action: Action::AskAi,
+            original: original.map(str::to_string),
             ..entry(9, instruction, result)
         }
     }
@@ -130,14 +130,14 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_entry_shows_instruction_original_and_result() {
-        let history = History::from(vec![edit(
+    fn an_ask_ai_entry_with_selection_shows_instruction_original_and_result() {
+        let history = History::from(vec![ask_ai(
             "translate to English",
-            "我們明天開會",
+            Some("我們明天開會"),
             "We have a meeting tomorrow.",
         )]);
         let row = &rows(&history)[0];
-        assert_eq!(row.chip, "Edit");
+        assert_eq!(row.chip, "Ask AI");
         assert_eq!(row.instruction.as_deref(), Some("translate to English"));
         assert_eq!(row.original.as_deref(), Some("我們明天開會"));
         assert_eq!(row.result, "We have a meeting tomorrow.");
@@ -145,10 +145,25 @@ mod tests {
     }
 
     #[test]
+    fn an_ask_ai_entry_without_selection_shows_instruction_and_result_only() {
+        let history = History::from(vec![ask_ai(
+            "幫我寫一段請假訊息",
+            None,
+            "今日因身體不適請假一天。",
+        )]);
+        let row = &rows(&history)[0];
+        assert_eq!(row.chip, "Ask AI");
+        assert_eq!(row.instruction.as_deref(), Some("幫我寫一段請假訊息"));
+        assert_eq!(row.original, None);
+        assert_eq!(row.result, "今日因身體不適請假一天。");
+        assert_eq!(row.heard, None);
+    }
+
+    #[test]
     fn a_long_original_is_shortened_but_the_result_is_not() {
         let original = "字".repeat(300);
         let result = "x".repeat(300);
-        let history = History::from(vec![edit("shorten", &original, &result)]);
+        let history = History::from(vec![ask_ai("shorten", Some(&original), &result)]);
         let row = &rows(&history)[0];
         let shown = row.original.as_deref().unwrap();
         assert_eq!(shown.chars().count(), ORIGINAL_PREVIEW_CHARS + 1);

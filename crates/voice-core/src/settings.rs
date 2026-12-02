@@ -29,7 +29,7 @@ impl Shortcut {
         match action {
             Action::Dictate => Shortcut::TapRightCommand,
             Action::DictateInEnglish => Shortcut::TapRightCommandRightShift,
-            Action::EditSelection => Shortcut::RightOptionSpace,
+            Action::AskAi => Shortcut::RightOptionSpace,
         }
     }
 
@@ -38,7 +38,7 @@ impl Shortcut {
         match self {
             Shortcut::TapRightCommand => Action::Dictate,
             Shortcut::TapRightCommandRightShift => Action::DictateInEnglish,
-            Shortcut::RightOptionSpace => Action::EditSelection,
+            Shortcut::RightOptionSpace => Action::AskAi,
         }
     }
 }
@@ -165,7 +165,7 @@ mod tests {
             Shortcut::TapRightCommandRightShift
         );
         assert_eq!(
-            Shortcut::for_action(Action::EditSelection),
+            Shortcut::for_action(Action::AskAi),
             Shortcut::RightOptionSpace
         );
     }

@@ -642,7 +642,7 @@ mod tests {
             decided,
             [
                 KeyDecision::PASS,
-                swallowed(EditSelection),
+                swallowed(AskAi),
                 KeyDecision::SWALLOW,
                 KeyDecision::SWALLOW,
                 KeyDecision::PASS,
@@ -729,7 +729,7 @@ mod tests {
 
         let produced = events(&mut keys, &option_space(RIGHT_OPTION, R_OPT));
 
-        assert_eq!(produced, [ActionTapped(EditSelection)]);
+        assert_eq!(produced, [ActionTapped(AskAi)]);
     }
 
     #[test]
@@ -745,7 +745,7 @@ mod tests {
             ],
         );
 
-        assert_eq!(produced, [ActionTapped(EditSelection)]);
+        assert_eq!(produced, [ActionTapped(AskAi)]);
     }
 
     // --- Escape and unrelated input ------------------------------------------
