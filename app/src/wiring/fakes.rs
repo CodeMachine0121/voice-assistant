@@ -132,10 +132,14 @@ impl Polisher for DemoSpeech {
             WritingTask::TranslateToEnglish { heard } => {
                 sample(heard).map(|(_, _, english)| english.to_string())
             }
-            WritingTask::EditSelection {
+            WritingTask::AskAi {
                 instruction,
-                selection,
-            } => Some(format!("{selection} (edited: {instruction})")),
+                selection: Some(selection),
+            } => Some(format!("{selection} (ask AI: {instruction})")),
+            WritingTask::AskAi {
+                instruction,
+                selection: None,
+            } => Some(format!("(ask AI: {instruction})")),
         }
         .ok_or_else(|| PolishError::InvalidResponse("unknown demo sentence".into()))
     }
@@ -302,14 +306,28 @@ mod tests {
             &none,
         );
         assert_eq!(translated, Ok(SAMPLES[2].2.to_string()));
-        let edited = speech.polish(
-            &WritingTask::EditSelection {
+        let with_selection = speech.polish(
+            &WritingTask::AskAi {
                 instruction: "shorten",
-                selection: "long text",
+                selection: Some("long text"),
             },
             &none,
         );
-        assert_eq!(edited, Ok("long text (edited: shorten)".to_string()));
+        assert_eq!(
+            with_selection,
+            Ok("long text (ask AI: shorten)".to_string())
+        );
+        let without_selection = speech.polish(
+            &WritingTask::AskAi {
+                instruction: "write a greeting",
+                selection: None,
+            },
+            &none,
+        );
+        assert_eq!(
+            without_selection,
+            Ok("(ask AI: write a greeting)".to_string())
+        );
     }
 
     #[test]

@@ -12,11 +12,9 @@ pub enum Problem {
         provider: SpeechProvider,
         failure: SpeechFailure,
     },
-    /// The writing assistant answered an Edit selection with nothing usable.
+    /// The writing assistant answered Ask AI with nothing usable.
     InstructionNotCarriedOut,
-    /// Edit selection was started with nothing selected.
-    NoSelection,
-    /// Edit selection was started with more than `rules::MAX_SELECTION_CHARS` selected.
+    /// Ask AI was started with more than `rules::MAX_SELECTION_CHARS` selected.
     SelectionTooLong,
     MicrophonePermission,
     AccessibilityPermission,
@@ -33,15 +31,12 @@ impl fmt::Display for Problem {
             Problem::AssistantUnreachable(Action::DictateInEnglish) => {
                 write!(f, "Translation skipped — writing assistant not reachable")
             }
-            Problem::AssistantUnreachable(Action::EditSelection) => write!(
+            Problem::AssistantUnreachable(Action::AskAi) => write!(
                 f,
                 "Couldn't run the instruction — writing assistant not reachable"
             ),
             Problem::InstructionNotCarriedOut => write!(f, "Couldn't run the instruction"),
             Problem::Speech { provider, failure } => failure.describe(*provider, f),
-            Problem::NoSelection => {
-                write!(f, "Select text first, then start Edit selection again")
-            }
             Problem::SelectionTooLong => {
                 write!(f, "Selection too long — select at most 10,000 characters")
             }
@@ -120,6 +115,15 @@ impl From<&TranscribeError> for SpeechFailure {
     }
 }
 
+/// The completed output of an action delivered to the result pop-up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskResult {
+    pub action: Action,
+    pub instruction: String,
+    pub selection: Option<String>,
+    pub result: String,
+}
+
 /// What the user sees about the current recording.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
@@ -132,6 +136,8 @@ pub enum Status {
     /// The recording is being turned into text for this action.
     Working(Action),
     Done,
+    /// A pop-up action finished with a result ready to display.
+    TaskCompleted(TaskResult),
     Cancelled,
     Problem(Problem),
 }
@@ -183,7 +189,7 @@ mod tests {
                 "Translation skipped — writing assistant not reachable",
             ),
             (
-                Problem::AssistantUnreachable(Action::EditSelection),
+                Problem::AssistantUnreachable(Action::AskAi),
                 "Couldn't run the instruction — writing assistant not reachable",
             ),
             (
@@ -209,10 +215,6 @@ mod tests {
             (
                 openai(SpeechFailure::NotTranscribed),
                 "OpenAI couldn't turn the recording into words",
-            ),
-            (
-                Problem::NoSelection,
-                "Select text first, then start Edit selection again",
             ),
             (
                 Problem::SelectionTooLong,

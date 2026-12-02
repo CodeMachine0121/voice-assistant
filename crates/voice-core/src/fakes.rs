@@ -52,9 +52,9 @@ impl Transcriber for FakeTranscriber {
 pub enum Task {
     CleanUp(String),
     TranslateToEnglish(String),
-    EditSelection {
+    AskAi {
         instruction: String,
-        selection: String,
+        selection: Option<String>,
     },
 }
 
@@ -63,12 +63,12 @@ impl From<&WritingTask<'_>> for Task {
         match *task {
             WritingTask::CleanUp { heard } => Task::CleanUp(heard.into()),
             WritingTask::TranslateToEnglish { heard } => Task::TranslateToEnglish(heard.into()),
-            WritingTask::EditSelection {
+            WritingTask::AskAi {
                 instruction,
                 selection,
-            } => Task::EditSelection {
+            } => Task::AskAi {
                 instruction: instruction.into(),
-                selection: selection.into(),
+                selection: selection.map(str::to_string),
             },
         }
     }

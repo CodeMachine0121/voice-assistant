@@ -3,8 +3,9 @@
 use crate::script::to_traditional;
 use crate::speech::contains_speech;
 use crate::{
-    Action, History, HistoryEntry, HistoryStore, PersonalDictionary, PolishError, Polisher,
-    PreparedAction, Problem, Recording, Settings, Status, TextInserter, Transcriber, WritingTask,
+    Action, Delivery, History, HistoryEntry, HistoryStore, PersonalDictionary, PolishError,
+    Polisher, PreparedAction, Problem, Recording, Settings, Status, TaskResult, TextInserter,
+    Transcriber, WritingTask,
 };
 use chrono::Local;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -91,17 +92,15 @@ impl DictationPipeline {
             .map(|task| self.ask(&task, &settings.dictionary));
         let (text, assistant_problem) = match (action, reply) {
             (_, None) => (heard.clone(), None),
-            // The selection stays as it was: nothing to write, nothing to record.
-            (PreparedAction::EditSelection { .. }, Some(Reply::Unreachable)) => {
-                return Outcome::problem_without_entry(Problem::AssistantUnreachable(
-                    Action::EditSelection,
-                ))
+            // Nothing to show or record when Ask AI cannot carry out the instruction.
+            (PreparedAction::AskAi { .. }, Some(Reply::Unreachable)) => {
+                return Outcome::problem_without_entry(Problem::AssistantUnreachable(Action::AskAi))
             }
-            (PreparedAction::EditSelection { .. }, Some(Reply::Unusable)) => {
+            (PreparedAction::AskAi { .. }, Some(Reply::Unusable)) => {
                 return Outcome::problem_without_entry(Problem::InstructionNotCarriedOut)
             }
             // Only Dictate keeps the speaker's language, so only it is forced to Traditional;
-            // an Edit instruction may ask for Simplified.
+            // an Ask AI instruction may ask for Simplified.
             (PreparedAction::Dictate, Some(Reply::Text(result))) => (to_traditional(&result), None),
             (_, Some(Reply::Text(result))) => (result, None),
             // Writing at the cursor falls back to the heard words.
@@ -112,12 +111,23 @@ impl DictationPipeline {
             ),
         };
         let original = match action {
-            PreparedAction::EditSelection { selection } => Some(selection.clone()),
+            PreparedAction::AskAi { selection } => selection.clone(),
             _ => None,
         };
 
-        // An accessibility problem matters more than skipped cleanup: the text did not land.
-        let problem = self.inserter.insert(&text).err().or(assistant_problem);
+        let status = match action.action().delivery() {
+            Delivery::InsertAtCursor => {
+                // An accessibility problem matters more than skipped cleanup: the text did not land.
+                let problem = self.inserter.insert(&text).err().or(assistant_problem);
+                problem.map_or(Status::Done, Status::Problem)
+            }
+            Delivery::ShowPopup => Status::TaskCompleted(TaskResult {
+                action: action.action(),
+                instruction: heard.clone(),
+                selection: original.clone(),
+                result: text.clone(),
+            }),
+        };
 
         let entry = HistoryEntry {
             at: Local::now(),
@@ -129,7 +139,7 @@ impl DictationPipeline {
         self.record(entry.clone());
 
         Outcome {
-            status: problem.map_or(Status::Done, Status::Problem),
+            status,
             entry: Some(entry),
         }
     }
@@ -222,10 +232,14 @@ mod tests {
         }
     }
 
-    fn edit(selection: &str) -> PreparedAction {
-        PreparedAction::EditSelection {
-            selection: selection.into(),
+    fn ask_with(selection: &str) -> PreparedAction {
+        PreparedAction::AskAi {
+            selection: Some(selection.into()),
         }
+    }
+
+    fn ask_only() -> PreparedAction {
+        PreparedAction::AskAi { selection: None }
     }
 
     const DICTATE: PreparedAction = PreparedAction::Dictate;
@@ -431,82 +445,143 @@ mod tests {
         assert_eq!(outcome.status, Status::Done);
     }
 
-    // ---- Edit selection ----------------------------------------------------
+    // ---- Ask AI ------------------------------------------------------------
 
     #[test]
-    fn edit_applies_the_instruction_to_the_selection_and_replaces_it() {
-        let rig = Rig::new("translate to English", Ok("We have a meeting tomorrow."));
+    fn ask_ai_with_selection_returns_task_result_without_inserting() {
+        let rig = Rig::new("幫我翻譯成中文", Ok("你好，你好嗎？"));
 
-        let outcome = rig.run(&edit("我們明天開會"), &cleanup_on());
+        let outcome = rig.run(&ask_with("Hello, how are you?"), &cleanup_on());
 
-        assert_eq!(outcome.status, Status::Done);
+        assert_eq!(
+            outcome.status,
+            Status::TaskCompleted(TaskResult {
+                action: Action::AskAi,
+                instruction: "幫我翻譯成中文".into(),
+                selection: Some("Hello, how are you?".into()),
+                result: "你好，你好嗎？".into(),
+            })
+        );
         assert_eq!(
             rig.polisher.tasks(),
-            [Task::EditSelection {
-                instruction: "translate to English".into(),
-                selection: "我們明天開會".into(),
+            [Task::AskAi {
+                instruction: "幫我翻譯成中文".into(),
+                selection: Some("Hello, how are you?".into()),
             }]
         );
-        // inserting while the text is still selected replaces it
-        assert_eq!(rig.inserter.inserted(), ["We have a meeting tomorrow."]);
+        assert!(
+            rig.inserter.inserted().is_empty(),
+            "Ask AI never modifies the front app"
+        );
     }
 
     #[test]
-    fn edit_records_instruction_original_and_result() {
-        let rig = Rig::new("translate to English", Ok("We have a meeting tomorrow."));
+    fn ask_ai_without_selection_returns_task_result_without_inserting() {
+        let rig = Rig::new(
+            "幫我寫一段簡短的請假訊息",
+            Ok("主管您好，今日因身體不適請假一天。"),
+        );
 
-        rig.run(&edit("我們明天開會"), &cleanup_on());
+        let outcome = rig.run(&ask_only(), &cleanup_on());
+
+        assert_eq!(
+            outcome.status,
+            Status::TaskCompleted(TaskResult {
+                action: Action::AskAi,
+                instruction: "幫我寫一段簡短的請假訊息".into(),
+                selection: None,
+                result: "主管您好，今日因身體不適請假一天。".into(),
+            })
+        );
+        assert_eq!(
+            rig.polisher.tasks(),
+            [Task::AskAi {
+                instruction: "幫我寫一段簡短的請假訊息".into(),
+                selection: None,
+            }]
+        );
+        assert!(rig.inserter.inserted().is_empty());
+        let entry = rig.last_saved().entries()[0].clone();
+        assert_eq!(entry.action, Action::AskAi);
+        assert_eq!(entry.action.label(), "Ask AI");
+        assert_eq!(entry.raw, "幫我寫一段簡短的請假訊息");
+        assert_eq!(entry.original, None);
+        assert_eq!(entry.polished, "主管您好，今日因身體不適請假一天。");
+    }
+
+    #[test]
+    fn ask_ai_with_selection_records_instruction_original_and_result() {
+        let rig = Rig::new("翻成英文", Ok("We have a meeting tomorrow."));
+
+        rig.run(&ask_with("我們明天開會"), &cleanup_on());
 
         let entry = rig.last_saved().entries()[0].clone();
-        assert_eq!(entry.action, Action::EditSelection);
-        assert_eq!(entry.action.label(), "Edit");
-        assert_eq!(entry.raw, "translate to English");
+        assert_eq!(entry.action, Action::AskAi);
+        assert_eq!(entry.action.label(), "Ask AI");
+        assert_eq!(entry.raw, "翻成英文");
         assert_eq!(entry.original.as_deref(), Some("我們明天開會"));
         assert_eq!(entry.polished, "We have a meeting tomorrow.");
     }
 
     #[test]
-    fn edit_runs_even_when_cleanup_is_off() {
-        let rig = Rig::new("幫我翻譯成中文", Ok("你好，你好嗎？"));
+    fn ask_ai_runs_even_when_cleanup_is_off() {
+        let rig = Rig::new("幫我寫一句感謝信結尾", Ok("誠摯感謝您的協助。"));
 
-        rig.run(&edit("Hello, how are you?"), &cleanup_off());
+        let outcome = rig.run(&ask_only(), &cleanup_off());
 
-        assert_eq!(rig.inserter.inserted(), ["你好，你好嗎？"]);
+        assert_eq!(
+            outcome.status,
+            Status::TaskCompleted(TaskResult {
+                action: Action::AskAi,
+                instruction: "幫我寫一句感謝信結尾".into(),
+                selection: None,
+                result: "誠摯感謝您的協助。".into(),
+            })
+        );
+        assert!(rig.inserter.inserted().is_empty());
     }
 
     #[test]
-    fn edit_writes_the_result_as_given_so_an_instruction_may_ask_for_simplified() {
+    fn ask_ai_keeps_result_as_given_so_an_instruction_may_ask_for_simplified() {
         let rig = Rig::new("翻譯成簡體中文", Ok("我们明天开会"));
 
-        rig.run(&edit("我們明天開會"), &cleanup_on());
+        let outcome = rig.run(&ask_with("我們明天開會"), &cleanup_on());
 
-        assert_eq!(rig.inserter.inserted(), ["我们明天开会"]);
+        assert_eq!(
+            outcome.status,
+            Status::TaskCompleted(TaskResult {
+                action: Action::AskAi,
+                instruction: "翻譯成簡體中文".into(),
+                selection: Some("我們明天開會".into()),
+                result: "我们明天开会".into(),
+            })
+        );
     }
 
     #[test]
-    fn edit_receives_a_simplified_instruction_as_traditional() {
+    fn ask_ai_receives_a_simplified_instruction_as_traditional() {
         let rig = Rig::new("缩短成一句话", Ok("One sentence."));
 
-        rig.run(&edit("First. Second. Third."), &cleanup_on());
+        rig.run(&ask_with("First. Second. Third."), &cleanup_on());
 
         assert_eq!(
             rig.polisher.tasks(),
-            [Task::EditSelection {
+            [Task::AskAi {
                 instruction: "縮短成一句話".into(),
-                selection: "First. Second. Third.".into(),
+                selection: Some("First. Second. Third.".into()),
             }]
         );
     }
 
     #[test]
-    fn unreachable_assistant_during_edit_changes_nothing_and_records_nothing() {
+    fn unreachable_assistant_during_ask_ai_shows_problem_and_records_nothing() {
         let rig = Rig::new("translate to English", unreachable());
 
-        let outcome = rig.run(&edit("我們明天開會"), &cleanup_on());
+        let outcome = rig.run(&ask_with("我們明天開會"), &cleanup_on());
 
         assert_eq!(
             outcome.status,
-            Status::Problem(Problem::AssistantUnreachable(Action::EditSelection))
+            Status::Problem(Problem::AssistantUnreachable(Action::AskAi))
         );
         assert_eq!(
             outcome.status_message(),
@@ -517,11 +592,11 @@ mod tests {
     }
 
     #[test]
-    fn unusable_answer_during_edit_changes_nothing_and_says_so() {
+    fn unusable_answer_during_ask_ai_shows_problem_and_records_nothing() {
         for answer in [Ok("  \n"), Err(PolishError::InvalidResponse("bad".into()))] {
             let rig = Rig::new("translate to English", answer);
 
-            let outcome = rig.run(&edit("我們明天開會"), &cleanup_on());
+            let outcome = rig.run(&ask_with("我們明天開會"), &cleanup_on());
 
             assert_eq!(
                 outcome.status,
@@ -534,12 +609,12 @@ mod tests {
     }
 
     #[test]
-    fn silence_during_edit_changes_nothing() {
+    fn silence_during_ask_ai_changes_nothing() {
         let rig = Rig::new("Thank you.", Ok("Thank you."));
 
         let outcome = rig
             .pipeline()
-            .process(silence(), &edit("我們明天開會"), &cleanup_on());
+            .process(silence(), &ask_with("我們明天開會"), &cleanup_on());
 
         assert_eq!(outcome.status, Status::Problem(Problem::NoSpeech));
         assert_eq!(outcome.status_message(), "No speech heard");
@@ -566,7 +641,7 @@ mod tests {
             dictionary: PersonalDictionary::from_words(["Cafler"]),
             ..Settings::default()
         };
-        for action in [DICTATE, ENGLISH, edit("x")] {
+        for action in [DICTATE, ENGLISH, ask_with("x"), ask_only()] {
             let rig = Rig::new("I work at caffler", Ok("I work at Cafler."));
 
             rig.run(&action, &settings);
@@ -578,7 +653,7 @@ mod tests {
 
     #[test]
     fn silence_writes_nothing_and_records_nothing_in_any_action() {
-        for action in [DICTATE, ENGLISH, edit("x")] {
+        for action in [DICTATE, ENGLISH, ask_with("x"), ask_only()] {
             let rig = Rig::new("Thank you.", Ok("Thank you."));
 
             let outcome = rig.pipeline().process(silence(), &action, &cleanup_on());
@@ -646,7 +721,7 @@ mod tests {
     #[test]
     fn speech_provider_failures_are_explained_and_write_nothing_in_any_action() {
         for (error, problem, message) in speech_failures() {
-            for action in [DICTATE, ENGLISH, edit("我們明天開會")] {
+            for action in [DICTATE, ENGLISH, ask_with("我們明天開會"), ask_only()] {
                 let rig = Rig {
                     transcriber: FakeTranscriber::new(Err(error.clone())),
                     ..Rig::new("", Ok("x"))

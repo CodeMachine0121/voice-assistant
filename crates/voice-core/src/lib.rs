@@ -16,7 +16,7 @@ pub mod settings;
 pub mod speech;
 pub mod status;
 
-pub use action::{Action, PreparedAction, WritingTask};
+pub use action::{Action, Delivery, PreparedAction, WritingTask};
 pub use controller::{Command, ControllerEvent, SessionController, ShortcutEvent};
 pub use dictionary::PersonalDictionary;
 pub use engine::{Engine, EngineDeps, EngineHandle};
@@ -29,4 +29,4 @@ pub use ports::{
 pub use recording::Recording;
 pub use rules::MAX_SELECTION_CHARS;
 pub use settings::{Settings, Shortcut, SpeechProvider, SpeechSettings};
-pub use status::{Problem, SpeechFailure, Status};
+pub use status::{Problem, SpeechFailure, Status, TaskResult};

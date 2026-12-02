@@ -12,24 +12,31 @@ pub enum Action {
     Dictate,
     /// Write what was said, in English.
     DictateInEnglish,
-    /// Apply the spoken instruction to the selected text and replace it.
-    EditSelection,
+    /// Run a spoken task with the writing assistant (with or without selected text)
+    /// and display the result in the result pop-up without altering the front app.
+    #[serde(alias = "EditSelection")]
+    AskAi,
+}
+
+/// How an action delivers its finished text to the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// Insert or replace text at the front app's cursor.
+    InsertAtCursor,
+    /// Leave the front app untouched and present the output in the result pop-up.
+    ShowPopup,
 }
 
 impl Action {
     /// Every action, in the order they are presented to the user.
-    pub const ALL: [Action; 3] = [
-        Action::Dictate,
-        Action::DictateInEnglish,
-        Action::EditSelection,
-    ];
+    pub const ALL: [Action; 3] = [Action::Dictate, Action::DictateInEnglish, Action::AskAi];
 
     /// Short name shown on the indicator chip and in history.
     pub fn label(self) -> &'static str {
         match self {
             Action::Dictate => "Dictate",
             Action::DictateInEnglish => "English",
-            Action::EditSelection => "Edit",
+            Action::AskAi => "Ask AI",
         }
     }
 
@@ -38,7 +45,15 @@ impl Action {
         match self {
             Action::Dictate => "Write what you say",
             Action::DictateInEnglish => "Write what you say in English",
-            Action::EditSelection => "Say what to do with the selected text",
+            Action::AskAi => "Run a spoken AI task with or without selected text",
+        }
+    }
+
+    /// Where finished output goes once the writing step succeeds.
+    pub fn delivery(self) -> Delivery {
+        match self {
+            Action::Dictate | Action::DictateInEnglish => Delivery::InsertAtCursor,
+            Action::AskAi => Delivery::ShowPopup,
         }
     }
 }
@@ -48,26 +63,37 @@ impl Action {
 pub enum PreparedAction {
     Dictate,
     DictateInEnglish,
-    /// `selection` is the text selected in the front app when the shortcut was pressed.
-    EditSelection {
-        selection: String,
+    /// `selection` is the optional text selected in the front app when the shortcut was pressed.
+    AskAi {
+        selection: Option<String>,
     },
 }
 
 impl PreparedAction {
-    /// Gets `action` ready to run. Only Edit selection reads the selection: it must not be
-    /// empty and may hold at most `MAX_SELECTION_CHARS` characters (inclusive).
+    /// Gets `action` ready to run. Only Ask AI reads the front app's selection: selection is
+    /// optional (empty, whitespace-only, or unreadable selections degrade to `None`), while
+    /// selections over `MAX_SELECTION_CHARS` characters are refused.
     pub fn prepare(action: Action, selection: &dyn SelectionReader) -> Result<Self, Problem> {
         match action {
             Action::Dictate => Ok(PreparedAction::Dictate),
             Action::DictateInEnglish => Ok(PreparedAction::DictateInEnglish),
-            Action::EditSelection => match selection.selected_text()? {
-                Some(text) if text.trim().is_empty() => Err(Problem::NoSelection),
-                Some(text) if text.chars().count() > MAX_SELECTION_CHARS => {
+            Action::AskAi => match selection.selected_text() {
+                Ok(Some(text)) if text.trim().is_empty() => {
+                    Ok(PreparedAction::AskAi { selection: None })
+                }
+                Ok(Some(text)) if text.chars().count() > MAX_SELECTION_CHARS => {
                     Err(Problem::SelectionTooLong)
                 }
-                Some(text) => Ok(PreparedAction::EditSelection { selection: text }),
-                None => Err(Problem::NoSelection),
+                Ok(Some(text)) => Ok(PreparedAction::AskAi {
+                    selection: Some(text),
+                }),
+                Ok(None) => Ok(PreparedAction::AskAi { selection: None }),
+                Err(problem) => {
+                    log::warn!(
+                        "could not read selection for Ask AI, continuing without it: {problem}"
+                    );
+                    Ok(PreparedAction::AskAi { selection: None })
+                }
             },
         }
     }
@@ -76,7 +102,7 @@ impl PreparedAction {
         match self {
             PreparedAction::Dictate => Action::Dictate,
             PreparedAction::DictateInEnglish => Action::DictateInEnglish,
-            PreparedAction::EditSelection { .. } => Action::EditSelection,
+            PreparedAction::AskAi { .. } => Action::AskAi,
         }
     }
 
@@ -91,9 +117,9 @@ impl PreparedAction {
             PreparedAction::Dictate if !cleanup_enabled => None,
             PreparedAction::Dictate => Some(WritingTask::CleanUp { heard }),
             PreparedAction::DictateInEnglish => Some(WritingTask::TranslateToEnglish { heard }),
-            PreparedAction::EditSelection { selection } => Some(WritingTask::EditSelection {
+            PreparedAction::AskAi { selection } => Some(WritingTask::AskAi {
                 instruction: heard,
-                selection,
+                selection: selection.as_deref(),
             }),
         }
     }
@@ -107,10 +133,10 @@ pub enum WritingTask<'a> {
     CleanUp { heard: &'a str },
     /// Clean up the heard words and write them in natural English.
     TranslateToEnglish { heard: &'a str },
-    /// Apply the spoken `instruction` to `selection`.
-    EditSelection {
+    /// Carry out the spoken `instruction`, optionally using `selection` as reference material.
+    AskAi {
         instruction: &'a str,
-        selection: &'a str,
+        selection: Option<&'a str>,
     },
 }
 
@@ -131,9 +157,22 @@ mod tests {
             [
                 ("Dictate", "Write what you say"),
                 ("English", "Write what you say in English"),
-                ("Edit", "Say what to do with the selected text"),
+                (
+                    "Ask AI",
+                    "Run a spoken AI task with or without selected text"
+                ),
             ]
         );
+    }
+
+    #[test]
+    fn delivery_separates_cursor_insertion_from_popup() {
+        assert_eq!(Action::Dictate.delivery(), Delivery::InsertAtCursor);
+        assert_eq!(
+            Action::DictateInEnglish.delivery(),
+            Delivery::InsertAtCursor
+        );
+        assert_eq!(Action::AskAi.delivery(), Delivery::ShowPopup);
     }
 
     #[test]
@@ -157,15 +196,15 @@ mod tests {
     }
 
     #[test]
-    fn edit_selection_holds_the_selected_text() {
+    fn ask_ai_holds_the_selected_text_when_present() {
         let reader = FakeSelectionReader::new(Ok(Some("我們明天開會")));
 
-        let prepared = PreparedAction::prepare(Action::EditSelection, &*reader);
+        let prepared = PreparedAction::prepare(Action::AskAi, &*reader);
 
         assert_eq!(
             prepared,
-            Ok(PreparedAction::EditSelection {
-                selection: "我們明天開會".into()
+            Ok(PreparedAction::AskAi {
+                selection: Some("我們明天開會".into())
             })
         );
         assert_eq!(reader.calls(), 1);
@@ -177,11 +216,13 @@ mod tests {
         let text = "字".repeat(MAX_SELECTION_CHARS);
         let reader = FakeSelectionReader::new(Ok(Some(&text)));
 
-        let prepared = PreparedAction::prepare(Action::EditSelection, &*reader);
+        let prepared = PreparedAction::prepare(Action::AskAi, &*reader);
 
         assert_eq!(
             prepared,
-            Ok(PreparedAction::EditSelection { selection: text })
+            Ok(PreparedAction::AskAi {
+                selection: Some(text)
+            })
         );
     }
 
@@ -191,18 +232,18 @@ mod tests {
         let reader = FakeSelectionReader::new(Ok(Some(&text)));
 
         assert_eq!(
-            PreparedAction::prepare(Action::EditSelection, &*reader),
+            PreparedAction::prepare(Action::AskAi, &*reader),
             Err(Problem::SelectionTooLong)
         );
     }
 
     #[test]
-    fn nothing_selected_is_refused() {
+    fn nothing_selected_prepares_ask_ai_without_selection() {
         let reader = FakeSelectionReader::new(Ok(None));
 
         assert_eq!(
-            PreparedAction::prepare(Action::EditSelection, &*reader),
-            Err(Problem::NoSelection)
+            PreparedAction::prepare(Action::AskAi, &*reader),
+            Ok(PreparedAction::AskAi { selection: None })
         );
     }
 
@@ -211,25 +252,25 @@ mod tests {
         let reader = FakeSelectionReader::new(Ok(Some(" \n\t")));
 
         assert_eq!(
-            PreparedAction::prepare(Action::EditSelection, &*reader),
-            Err(Problem::NoSelection)
+            PreparedAction::prepare(Action::AskAi, &*reader),
+            Ok(PreparedAction::AskAi { selection: None })
         );
     }
 
     #[test]
-    fn a_failure_to_read_the_selection_is_passed_on() {
+    fn missing_accessibility_permission_still_prepares_ask_ai_without_selection() {
         let reader = FakeSelectionReader::new(Err(Problem::AccessibilityPermission));
 
         assert_eq!(
-            PreparedAction::prepare(Action::EditSelection, &*reader),
-            Err(Problem::AccessibilityPermission)
+            PreparedAction::prepare(Action::AskAi, &*reader),
+            Ok(PreparedAction::AskAi { selection: None })
         );
     }
 
     #[test]
     fn a_prepared_action_knows_its_action() {
-        let edit = PreparedAction::EditSelection {
-            selection: "x".into(),
+        let ask = PreparedAction::AskAi {
+            selection: Some("x".into()),
         };
 
         assert_eq!(PreparedAction::Dictate.action(), Action::Dictate);
@@ -237,7 +278,7 @@ mod tests {
             PreparedAction::DictateInEnglish.action(),
             Action::DictateInEnglish
         );
-        assert_eq!(edit.action(), Action::EditSelection);
+        assert_eq!(ask.action(), Action::AskAi);
     }
 
     #[test]
@@ -266,17 +307,25 @@ mod tests {
     }
 
     #[test]
-    fn edit_selection_always_applies_the_heard_instruction_to_the_selection() {
-        let edit = PreparedAction::EditSelection {
-            selection: "我們明天開會".to_string(),
+    fn ask_ai_always_creates_an_ask_ai_task_with_or_without_selection() {
+        let with_selection = PreparedAction::AskAi {
+            selection: Some("我們明天開會".to_string()),
         };
+        let without_selection = PreparedAction::AskAi { selection: None };
 
         for cleanup_enabled in [true, false] {
             assert_eq!(
-                edit.writing_task("translate to English", cleanup_enabled),
-                Some(WritingTask::EditSelection {
+                with_selection.writing_task("translate to English", cleanup_enabled),
+                Some(WritingTask::AskAi {
                     instruction: "translate to English",
-                    selection: "我們明天開會",
+                    selection: Some("我們明天開會"),
+                })
+            );
+            assert_eq!(
+                without_selection.writing_task("幫我寫一段請假訊息", cleanup_enabled),
+                Some(WritingTask::AskAi {
+                    instruction: "幫我寫一段請假訊息",
+                    selection: None,
                 })
             );
         }

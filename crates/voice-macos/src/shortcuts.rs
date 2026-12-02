@@ -644,7 +644,7 @@ mod tests {
         assert_eq!(
             events.try_iter().collect::<Vec<_>>(),
             [
-                ShortcutEvent::ActionTapped(Action::EditSelection),
+                ShortcutEvent::ActionTapped(Action::AskAi),
                 ShortcutEvent::EscapePressed
             ]
         );

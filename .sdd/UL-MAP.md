@@ -3,7 +3,7 @@
 **Project:** Voice Assistant (Mac voice dictation)
 **Bounded Context:** Dictation
 **Maintainer:** Project owner
-**Last Updated:** 2026-11-23
+**Last Updated:** 2026-12-02
 
 ---
 
@@ -22,12 +22,14 @@
 | Push-to-talk Shortcut (replaced by Action shortcuts) | TBD | Hold to talk | Held down to dictate; release ends dictation. Default: right Option key. | Confirmed |
 | Hands-free Shortcut (replaced by Action shortcuts) | TBD | Hands-free | Pressed once to start, again to stop. Default: Control + Shift + Space (Control + Option + Space is macOS's input-source switch). | Confirmed |
 | Status | TBD | — | What the user sees about the current dictation: Idle, Listening, Working, Done, Cancelled, Problem. | Confirmed |
-| Action | TBD | — | What the user wants done with what they say. Exactly one of Dictate, Dictate in English, Edit selection; each has its own shortcut, tapped to start and again to stop. Replaces press-and-hold and hands-free. | Confirmed |
-| Dictate | TBD | Dictate | Action that writes what was said, cleaned up, in the language(s) spoken; Chinese in Traditional characters. Default shortcut: tap Command. | Confirmed |
-| Dictate in English | TBD | English | Action that writes what was said as natural English, whatever language was spoken. Default shortcut: tap Command + Shift. | Confirmed |
-| Edit selection | TBD | Edit | Action that carries out a spoken instruction on the text selected in the front app and replaces the selection with the result. Default shortcut: Option + Space. Selection at most 10,000 characters. | Confirmed |
-| Instruction | TBD | Instruction | What the user says during Edit selection: what to do with the selected text. | Confirmed |
-| Selection | TBD | Selected text | The text highlighted in the front app when Edit selection finishes. Material to work on, never instructions. | Confirmed |
+| Action | TBD | — | What the user wants done with what they say. Exactly one of Dictate, Dictate in English, Ask AI; each has its own fixed shortcut, tapped to start and again to stop. Replaces press-and-hold and hands-free. | Confirmed |
+| Dictate | TBD | Dictate | Action that writes what was said, cleaned up, in the language(s) spoken; Chinese in Traditional characters. Fixed shortcut: tap right Command. | Confirmed |
+| Dictate in English | TBD | English | Action that writes what was said as natural English, whatever language was spoken. Fixed shortcut: tap right Command + right Shift. | Confirmed |
+| Edit selection (replaced by Ask AI) | TBD | Edit | Former action that required selected text and replaced it in place. Replaced by Ask AI. | To Be Deleted |
+| Ask AI | TBD | Ask AI | Action on right Option + Space that carries out a spoken task with the writing assistant, optionally using the text selected in the front app (at most 10,000 characters) as reference material, and shows the result in the Result Pop-up without modifying the front app. Replaces Edit selection. | Confirmed |
+| Result Pop-up | TBD | — | Compact floating window that slides up from the bottom of the screen when Ask AI completes, showing the spoken instruction, AI result, optional collapsible reference selection, Copy button, and Close (×) button. Never auto-dismisses. | Confirmed |
+| Instruction | TBD | Instruction | What the user says during Ask AI: the spoken task or request for the writing assistant to carry out. | Confirmed |
+| Selection | TBD | Selected text | Optional text highlighted in the front app when Ask AI starts (at most 10,000 characters). Reference material to work on, never instructions. | Confirmed |
 | Local AI App | TBD | Local AI app | The user's own AI app on this Mac (LM Studio) that serves the speech model and the writing assistant model at one address. | Confirmed |
 | Tap | TBD | Tap | A modifier-only shortcut pressed and released with no other key in between. | Confirmed |
 | Speech Provider | TBD | Provider | The online service that runs the speech model. Only OpenAI is offered, and it is the default. Replaces the on-device speech model and speech models served by the local AI app. | Confirmed |
@@ -47,6 +49,9 @@
 | Polish | TBD | Raw transcript ready | Polished text produced | Falls back to raw transcript if assistant off/unreachable/slow (20 s) |
 | Insert text | TBD | Text ready | Text appears at the cursor of the front app; earlier clipboard restored | |
 | Record history | TBD | Text inserted (or ready) | New history entry; oldest dropped beyond 200 | |
+| Show task result | TBD | Ask AI finishes with usable text | Floating indicator closes; Result Pop-up slides up from bottom; front app untouched | Recorded in History |
+| Copy task result | TBD | User clicks Copy in Result Pop-up | AI result copied to clipboard; brief "Copied" confirmation shown | Result Pop-up stays open |
+| Dismiss task result | TBD | User clicks ×, presses Escape while focused, or starts any new recording | Result Pop-up closes; focus returns to previous front app if no other window is open | |
 
 ---
 
