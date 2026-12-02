@@ -17,6 +17,7 @@ pub struct VoiceApp {
 
 impl VoiceApp {
     pub fn new(cc: &eframe::CreationContext<'_>, services: Services) -> Self {
+        ui::theme::apply(&cc.egui_ctx);
         services.repaint.connect(cc.egui_ctx.clone());
 
         let (tx, commands) = unbounded();

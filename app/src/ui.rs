@@ -3,6 +3,7 @@
 pub mod history;
 pub mod indicator;
 pub mod settings;
+pub mod theme;
 
 use crate::focus::FocusRequest;
 use eframe::egui::{self, Color32, ViewportCommand};
