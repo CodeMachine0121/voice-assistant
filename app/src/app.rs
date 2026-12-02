@@ -99,6 +99,9 @@ impl eframe::App for VoiceApp {
 }
 
 /// Applies one user action emitted by the result pop-up viewport.
+/// Requests a repaint so state changes (including closing, toggling selection,
+/// or showing/expiring the "Copied" badge) are painted even while the invisible
+/// root viewport counts as hidden.
 fn apply_popup_action(
     ctx: &egui::Context,
     model: &mut AppModel,
@@ -108,18 +111,20 @@ fn apply_popup_action(
 ) {
     match action {
         PopupAction::Copy => {
-            if let Some(text) = model.result_popup.mark_copied(now) {
+            if let Some(text) = model.mark_popup_copied(now) {
                 ctx.copy_text(text);
-                ctx.request_repaint_after(COPIED_FEEDBACK);
+                ctx.request_repaint_after(COPIED_FEEDBACK + Duration::from_millis(20));
             }
         }
         PopupAction::ToggleSelection => {
-            model.result_popup.toggle_selection();
+            model.toggle_popup_selection();
         }
         PopupAction::Close => {
             model.close_result_popup(services);
+            ctx.send_viewport_cmd_to(ui::result_popup::id(), ViewportCommand::Close);
         }
     }
+    ctx.request_repaint();
 }
 
 /// Takes in the engine's statuses and the menu commands. Runs from `App::logic`,
@@ -397,6 +402,64 @@ mod tests {
 
         let popup_wait = model.result_popup.next_repaint(now).unwrap();
         assert!(delays.lock().unwrap().iter().any(|d| *d <= popup_wait));
+    }
+
+    #[test]
+    fn popup_actions_after_slide_settles_wake_hidden_root_viewport_and_expire_copied() {
+        let (services, probe) = test_services();
+        let now = Instant::now();
+        let mut model = AppModel::new(now);
+        let (_tx, rx) = unbounded();
+        probe.send_status(voice_core::Status::TaskCompleted(voice_core::TaskResult {
+            action: voice_core::Action::AskAi,
+            instruction: "翻成英文".into(),
+            selection: Some("早安".into()),
+            result: "Good morning.".into(),
+        }));
+        let _ = logic_at(now, true, &mut model, &services, &rx);
+        let settled = now + crate::result_popup::SLIDE_DURATION;
+        // Paint the final settled frame, then confirm idle.
+        let _ = logic_at(settled, true, &mut model, &services, &rx);
+        let (_, idle_cmds) = logic_at(settled, true, &mut model, &services, &rx);
+        assert!(idle_cmds.is_empty());
+
+        // ToggleSelection wakes hidden root viewport.
+        let ctx = egui::Context::default();
+        apply_popup_action(
+            &ctx,
+            &mut model,
+            &services,
+            PopupAction::ToggleSelection,
+            settled,
+        );
+        assert!(ctx.has_requested_repaint());
+        let (_, toggle_cmds) = logic_at(settled, true, &mut model, &services, &rx);
+        assert!(toggle_cmds.contains(&ViewportCommand::RequestPaintWhileHidden));
+
+        // Copy wakes hidden root viewport immediately and again when the Copied badge expires.
+        let ctx = egui::Context::default();
+        apply_popup_action(&ctx, &mut model, &services, PopupAction::Copy, settled);
+        let (_, copy_cmds) = logic_at(settled, true, &mut model, &services, &rx);
+        assert!(copy_cmds.contains(&ViewportCommand::RequestPaintWhileHidden));
+        let expired = settled + COPIED_FEEDBACK;
+        let (_, expire_cmds) = logic_at(expired, true, &mut model, &services, &rx);
+        assert!(expire_cmds.contains(&ViewportCommand::RequestPaintWhileHidden));
+        let (_, after_expire_cmds) = logic_at(expired, true, &mut model, &services, &rx);
+        assert!(after_expire_cmds.is_empty());
+
+        // Close sends ViewportCommand::Close to the popup viewport and wakes hidden root viewport.
+        let ctx = egui::Context::default();
+        let output = ctx.run_logic(&RawInput::default(), |ctx| {
+            apply_popup_action(ctx, &mut model, &services, PopupAction::Close, expired);
+        });
+        let popup_cmds = output
+            .viewport_commands
+            .get(&ui::result_popup::id())
+            .cloned()
+            .unwrap_or_default();
+        assert!(popup_cmds.contains(&ViewportCommand::Close));
+        let (_, close_cmds) = logic_at(expired, true, &mut model, &services, &rx);
+        assert!(close_cmds.contains(&ViewportCommand::RequestPaintWhileHidden));
     }
 
     #[test]

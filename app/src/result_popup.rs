@@ -40,6 +40,8 @@ pub struct SelectionPreview<'a> {
 /// Snapshot of everything the result pop-up renderer needs for one frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResultPopupView<'a> {
+    /// Monotonic counter incremented on every `open`, used to reset scroll and selection state.
+    pub generation: u64,
     pub action: Action,
     pub chip: &'static str,
     pub instruction: &'a str,
@@ -54,6 +56,7 @@ pub struct ResultPopupView<'a> {
 
 #[derive(Debug, Clone)]
 struct OpenPopup {
+    generation: u64,
     task: TaskResult,
     opened_at: Instant,
     selection_expanded: bool,
@@ -64,12 +67,15 @@ struct OpenPopup {
 #[derive(Debug, Clone, Default)]
 pub struct ResultPopupState {
     open: Option<OpenPopup>,
+    next_generation: u64,
 }
 
 impl ResultPopupState {
     /// Opens (or replaces) the pop-up with `task`, starting the bottom-up slide at `now`.
     pub fn open(&mut self, task: TaskResult, now: Instant) {
+        self.next_generation = self.next_generation.wrapping_add(1);
         self.open = Some(OpenPopup {
+            generation: self.next_generation,
             task,
             opened_at: now,
             selection_expanded: false,
@@ -120,6 +126,7 @@ impl ResultPopupState {
             selection.as_ref(),
         );
         Some(ResultPopupView {
+            generation: open.generation,
             action: open.task.action,
             chip: open.task.action.label(),
             instruction: &open.task.instruction,
@@ -406,6 +413,7 @@ mod tests {
         let t0 = Instant::now();
         let mut state = ResultPopupState::default();
         state.open(sample_task(Some("原文"), "Result 1"), t0);
+        let first_gen = state.view(t0).unwrap().generation;
         state.toggle_selection();
         state.mark_copied(t0);
 
@@ -415,6 +423,7 @@ mod tests {
 
         state.open(sample_task(Some("原文 2"), "Result 2"), t0 + ms(500));
         let view = state.view(t0 + ms(500)).unwrap();
+        assert_ne!(view.generation, first_gen);
         assert!(!view.copied);
         assert!(!view.selection.unwrap().expanded);
         assert_eq!(view.result, "Result 2");

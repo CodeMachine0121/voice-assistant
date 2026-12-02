@@ -39,6 +39,7 @@ pub fn show(ctx: &egui::Context, view: &ResultPopupView<'_>) -> Option<PopupActi
         ui.ctx()
             .send_viewport_cmd(ViewportCommand::InnerSize(view.size));
         if close_triggered(ui.ctx()) {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
             action = Some(PopupAction::Close);
             return;
         }
@@ -108,7 +109,8 @@ pub(crate) fn draw(
 
             ui.add_space(10.0);
 
-            // Instruction section (what the user asked).
+            // Instruction section (what the user asked), height-bounded so long
+            // spoken instructions can never crowd out the AI result body.
             let inset_resp = inset_frame(palette).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -119,11 +121,17 @@ pub(crate) fn draw(
                                 .small()
                                 .color(palette.text_secondary),
                         );
-                        ui.label(
-                            RichText::new(view.instruction)
-                                .size(13.0)
-                                .color(palette.text_primary),
-                        );
+                        ScrollArea::vertical()
+                            .id_salt(("result_popup_instruction", view.generation))
+                            .max_height(56.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(view.instruction)
+                                        .size(13.0)
+                                        .color(palette.text_primary),
+                                );
+                            });
                     });
                 });
             });
@@ -150,13 +158,14 @@ pub(crate) fn draw(
                     inset_frame(palette).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ScrollArea::vertical()
-                            .id_salt("result_popup_selection")
+                            .id_salt(("result_popup_selection", view.generation))
                             .max_height(84.0)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 let mut read_only = selection.text;
                                 ui.add(
                                     TextEdit::multiline(&mut read_only)
+                                        .id_salt(("result_popup_selection_text", view.generation))
                                         .frame(Frame::NONE)
                                         .desired_width(f32::INFINITY)
                                         .font(egui::FontId::proportional(12.5))
@@ -171,12 +180,13 @@ pub(crate) fn draw(
 
             // Primary scrollable and selectable AI result.
             ScrollArea::vertical()
-                .id_salt("result_popup_body")
+                .id_salt(("result_popup_body", view.generation))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let mut read_only = view.result;
                     ui.add(
                         TextEdit::multiline(&mut read_only)
+                            .id_salt(("result_popup_body_text", view.generation))
                             .frame(Frame::NONE)
                             .desired_width(f32::INFINITY)
                             .font(egui::FontId::proportional(14.5))
@@ -198,7 +208,7 @@ mod tests {
     use super::*;
     use crate::result_popup::{ResultPopupState, SLIDE_DURATION};
     use eframe::egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportInfo};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
     use voice_core::{Action, TaskResult};
 
     fn text_rects(shape: &egui::epaint::Shape, out: &mut Vec<(String, Rect)>) {
@@ -474,5 +484,107 @@ mod tests {
             assert!(all.contains(&"Copy"), "dark={dark}: {all:?}");
             assert!(all.contains(&"×"), "dark={dark}: {all:?}");
         }
+    }
+
+    #[test]
+    fn long_instruction_is_bounded_so_result_body_remains_visible() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let t0 = Instant::now();
+        let long_instruction = (0..30)
+            .map(|i| format!("Instruction step {i:02}: please consider this detail carefully"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut state = ResultPopupState::default();
+        state.open(
+            TaskResult {
+                action: Action::AskAi,
+                instruction: long_instruction,
+                selection: Some("Line A\nLine B\nLine C\nLine D\nLine E".into()),
+                result: "Final AI answer.".into(),
+            },
+            t0,
+        );
+        state.toggle_selection();
+        let view = state.view(t0 + SLIDE_DURATION).unwrap();
+
+        let (_, texts) = render(&ctx, &view, Vec::new());
+        let (_, result_rect) = texts
+            .iter()
+            .find(|(t, _)| t == "Final AI answer.")
+            .expect("AI result body must remain visible despite long instruction");
+        assert!(
+            result_rect.top() >= 0.0 && result_rect.bottom() <= view.size.y,
+            "result pushed outside card bounds: rect={result_rect:?}, size={:?}",
+            view.size
+        );
+    }
+
+    #[test]
+    fn reopening_popup_resets_scroll_offset_to_top() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply(&ctx);
+        let t0 = Instant::now();
+        let make_long = |tag: &str| {
+            (0..40)
+                .map(|i| format!("{tag} line {i:02}: detailed answer content"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let mut state = ResultPopupState::default();
+        state.open(task(None, &make_long("First")), t0);
+        let first_view = state.view(t0 + SLIDE_DURATION).unwrap();
+
+        let (_, first_initial) = render(&ctx, &first_view, Vec::new());
+        let initial_top = first_initial
+            .iter()
+            .find(|(t, _)| t.contains("First line 00:"))
+            .expect("first result top line")
+            .1
+            .top();
+
+        let scroll_pos = Pos2::new(first_view.size.x / 2.0, first_view.size.y - 40.0);
+        let _ = render(
+            &ctx,
+            &first_view,
+            vec![
+                Event::PointerMoved(scroll_pos),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, -240.0),
+                    modifiers: Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Trackpad,
+                },
+            ],
+        );
+        let (_, first_scrolled) = render(&ctx, &first_view, Vec::new());
+        let scrolled_top = first_scrolled
+            .iter()
+            .find(|(t, _)| t.contains("First line 00:"))
+            .expect("first result after scroll")
+            .1
+            .top();
+        assert!(scrolled_top < initial_top);
+
+        // Open a brand new result in the same egui context: scroll must reset to top.
+        state.open(
+            task(None, &make_long("Second")),
+            t0 + Duration::from_secs(1),
+        );
+        let second_view = state
+            .view(t0 + Duration::from_secs(1) + SLIDE_DURATION)
+            .unwrap();
+        let (_, second_initial) = render(&ctx, &second_view, Vec::new());
+        let second_top = second_initial
+            .iter()
+            .find(|(t, _)| t.contains("Second line 00:"))
+            .expect("second result top line")
+            .1
+            .top();
+        assert!(
+            (second_top - initial_top).abs() < 1.0,
+            "expected fresh scroll top ({initial_top}), got {second_top} (previous scrolled={scrolled_top})"
+        );
     }
 }

@@ -156,6 +156,8 @@ pub struct AppModel {
     noticed_status: Status,
     /// Whether the result pop-up had an active animation or feedback timer last frame.
     popup_timer_active: bool,
+    /// Whether a user action changed the result pop-up state since the last painted frame.
+    popup_dirty: bool,
 }
 
 impl AppModel {
@@ -171,19 +173,21 @@ impl AppModel {
             quit_requested: false,
             noticed_status: Status::Idle,
             popup_timer_active: false,
+            popup_dirty: false,
         }
     }
 
     /// Takes in every status the engine has published; history is reloaded after each
     /// finished action (Done, TaskCompleted, or a problem that may still have recorded
-    /// an entry). Any new listening session closes an open result pop-up so it never
-    /// overlaps the indicator. `true` when any status arrived.
+    /// an entry). Any status that shows the bottom floating indicator (listening,
+    /// working, cancelled, or a problem such as selection-too-long before listening)
+    /// closes an open result pop-up so the two never overlap. `true` when any status arrived.
     pub fn drain_statuses(&mut self, services: &Services, now: Instant) -> bool {
         let mut any = false;
         for status in services.engine.status.try_iter() {
             any = true;
             match status {
-                Status::Listening { .. } => {
+                Status::Listening { .. } | Status::Working(_) | Status::Cancelled => {
                     self.close_result_popup(services);
                     self.indicator.set_status(status, now);
                 }
@@ -192,12 +196,18 @@ impl AppModel {
                     self.indicator.set_status(Status::Idle, now);
                     self.result_popup.open(task, now);
                     self.popup_timer_active = true;
+                    self.popup_dirty = true;
                 }
-                Status::Done | Status::Problem(_) => {
+                Status::Problem(_) => {
+                    self.close_result_popup(services);
                     self.history = services.history_store.load();
                     self.indicator.set_status(status, now);
                 }
-                _ => {
+                Status::Done => {
+                    self.history = services.history_store.load();
+                    self.indicator.set_status(status, now);
+                }
+                Status::Idle => {
                     self.indicator.set_status(status, now);
                 }
             }
@@ -214,14 +224,31 @@ impl AppModel {
         expired
     }
 
-    /// `true` while the result pop-up is sliding in or showing a timed feedback badge,
-    /// and once more on the frame that timer finishes so hidden viewports paint the
-    /// settled state.
+    /// `true` while the result pop-up has a pending state change, is sliding in, or
+    /// is showing a timed feedback badge, and once more on the frame that timer
+    /// finishes so hidden viewports paint the settled state.
     pub fn popup_needs_paint(&mut self, now: Instant) -> bool {
         let active = self.result_popup.next_repaint(now).is_some();
-        let paint = active || self.popup_timer_active;
+        let dirty = std::mem::take(&mut self.popup_dirty);
+        let paint = dirty || active || self.popup_timer_active;
         self.popup_timer_active = active;
         paint
+    }
+
+    /// Toggles the result pop-up's reference selection preview and marks the pop-up
+    /// for a repaint (needed when the invisible root viewport counts as hidden).
+    pub fn toggle_popup_selection(&mut self) {
+        self.result_popup.toggle_selection();
+        self.popup_dirty = true;
+    }
+
+    /// Marks the result pop-up as copied at `now`, arms its feedback-expiry repaint
+    /// tracking, and returns the result text to place on the clipboard.
+    pub fn mark_popup_copied(&mut self, now: Instant) -> Option<String> {
+        let text = self.result_popup.mark_copied(now)?;
+        self.popup_timer_active = true;
+        self.popup_dirty = true;
+        Some(text)
     }
 
     /// Opening a window also brings it to the front with keyboard focus, whether it
@@ -260,6 +287,7 @@ impl AppModel {
     pub fn close_result_popup(&mut self, services: &Services) {
         if self.result_popup.close() {
             self.popup_timer_active = false;
+            self.popup_dirty = true;
             self.hand_back_after_last_window(services);
         }
     }
@@ -653,6 +681,37 @@ mod tests {
                 .is_some());
             assert_eq!(model.indicator.view(now + duration), None);
         }
+    }
+
+    #[test]
+    fn problem_before_listening_closes_open_result_popup_so_indicator_is_visible() {
+        let (services, probe) = test_services();
+        let now = Instant::now();
+        let mut model = AppModel::new(now);
+        publish(
+            &probe,
+            &[Status::TaskCompleted(task_result(
+                "ask",
+                None,
+                "Old answer",
+            ))],
+        );
+        model.drain_statuses(&services, now);
+        assert!(model.result_popup.is_open());
+
+        // Selection too long arrives directly without Status::Listening.
+        publish(&probe, &[Status::Problem(Problem::SelectionTooLong)]);
+        model.drain_statuses(&services, now + Duration::from_secs(1));
+
+        assert!(!model.result_popup.is_open());
+        assert_eq!(
+            model
+                .indicator
+                .view(now + Duration::from_secs(1))
+                .unwrap()
+                .text,
+            "Selection too long — select at most 10,000 characters"
+        );
     }
 
     #[test]
