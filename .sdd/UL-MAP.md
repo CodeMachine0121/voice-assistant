@@ -3,7 +3,7 @@
 **Project:** Voice Assistant (Mac voice dictation)
 **Bounded Context:** Dictation
 **Maintainer:** Project owner
-**Last Updated:** 2026-12-02
+**Last Updated:** 2026-12-03
 
 ---
 
@@ -44,7 +44,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | Start dictation | TBD | Shortcut pressed | Status becomes Listening; recording begins | Blocked if microphone permission missing |
 | Finish dictation | TBD | Shortcut released / pressed again / 5-minute limit | Recording is transcribed, polished, inserted | |
-| Cancel dictation | TBD | Escape while listening | Recording discarded; status Cancelled | Not added to history |
+| Cancel dictation | TBD | Escape while listening | Recording discarded immediately; Escape intercepted (not sent to front app); Speech Provider and Writing Assistant skipped; indicator hides silently and status returns to Idle | Not added to history; Escape passes through untouched when not listening |
 | Transcribe | TBD | Dictation finished | Raw transcript produced | Silence → "No speech heard" |
 | Polish | TBD | Raw transcript ready | Polished text produced | Falls back to raw transcript if assistant off/unreachable/slow (20 s) |
 | Insert text | TBD | Text ready | Text appears at the cursor of the front app; earlier clipboard restored | |
