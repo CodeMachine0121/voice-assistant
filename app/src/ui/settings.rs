@@ -1,13 +1,12 @@
 //! The Settings window.
 use crate::focus::FocusRequest;
-use crate::model::{Notice, SettingsSession};
+use crate::model::{FooterState, SettingsSession};
 use crate::permissions_view::{self, Access};
 use crate::settings_form::{
-    assistant_choices, assistant_label, key_status_text, speech_model_choices, writing_use,
+    action_key_caps, assistant_label, key_status_text, speech_model_choices, writing_use,
     CLEANUP_LABEL, SPEECH_GROUP, SPEECH_PRIVACY_NOTE, SPEECH_PURPOSE, WRITING_GROUP,
     WRITING_PURPOSE,
 };
-use crate::shortcut_names::key_caps;
 use crate::tasks::ModelsState;
 use crate::ui::theme::{
     card_frame, inset_frame, primary_button, row_divider, status_pill, subtle_button,
@@ -19,9 +18,8 @@ use eframe::egui::{
     self, ComboBox, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit,
     ViewportBuilder, ViewportId,
 };
-use std::time::{Duration, Instant};
-use voice_core::{Action, Shortcut, SpeechProvider};
-use voice_stt::KeyStatus;
+use std::time::Instant;
+use voice_core::{Action, SpeechProvider};
 
 pub fn id() -> ViewportId {
     ViewportId::from_hash_of("settings")
@@ -49,14 +47,15 @@ pub fn show(
         let palette = Palette::from_ui(ui);
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(palette.canvas))
-            .show(ui, |ui| draw(ui, session, services));
+            .show(ui, |ui| draw(ui, session, services, now));
         // Permission status changes outside the app; look again now and then.
-        ui.ctx().request_repaint_after(Duration::from_secs(1));
+        ui.ctx()
+            .request_repaint_after(permissions_view::RECHECK_EVERY);
     });
     closed
 }
 
-fn draw(ui: &mut egui::Ui, session: &mut SettingsSession, services: &Services) {
+fn draw(ui: &mut egui::Ui, session: &mut SettingsSession, services: &Services, now: Instant) {
     let palette = Palette::from_ui(ui);
     egui::Panel::bottom("settings_footer")
         .frame(
@@ -77,7 +76,7 @@ fn draw(ui: &mut egui::Ui, session: &mut SettingsSession, services: &Services) {
                         shortcuts(ui, &palette)
                     });
                     section(ui, &palette, SPEECH_GROUP, Some(SPEECH_PURPOSE), |ui| {
-                        speech_to_text(ui, &palette, session, services)
+                        speech_rows(ui, &palette, session, services)
                     });
                     section(ui, &palette, WRITING_GROUP, Some(WRITING_PURPOSE), |ui| {
                         writing_assistant(ui, &palette, session, services)
@@ -89,7 +88,7 @@ fn draw(ui: &mut egui::Ui, session: &mut SettingsSession, services: &Services) {
                         dictionary(ui, &palette, session)
                     });
                     section(ui, &palette, "Permissions", None, |ui| {
-                        permissions(ui, &palette, session, services)
+                        permissions(ui, &palette, session, services, now)
                     });
                 });
         });
@@ -159,7 +158,7 @@ fn shortcuts(ui: &mut egui::Ui, palette: &Palette) {
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // Right to left: the last key first.
-                for (i, key) in shortcut_keys(*action).iter().rev().enumerate() {
+                for (i, key) in action_key_caps(*action).iter().rev().enumerate() {
                     if i > 0 {
                         ui.label(RichText::new("+").small().color(palette.text_secondary));
                     }
@@ -182,11 +181,6 @@ fn shortcuts(ui: &mut egui::Ui, palette: &Palette) {
 /// Under the shortcuts: why the left-hand keys do nothing.
 pub const SHORTCUTS_NOTE: &str =
     "Only the right-hand ⌘, ⇧ and ⌥ keys count, so the left ones keep working as usual.";
-
-/// The key caps of the shortcut of `action`.
-fn shortcut_keys(action: Action) -> &'static [&'static str] {
-    key_caps(Shortcut::for_action(action))
-}
 
 /// A key cap: one key of a shortcut drawn as a small rounded box.
 fn key_cap(ui: &mut egui::Ui, palette: &Palette, key: &str) {
@@ -232,16 +226,6 @@ fn microphone(ui: &mut egui::Ui, palette: &Palette, session: &mut SettingsSessio
     );
 }
 
-/// The OpenAI model that turns the recording into words.
-fn speech_to_text(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    session: &mut SettingsSession,
-    services: &Services,
-) {
-    speech_rows(ui, palette, session, services);
-}
-
 /// The model in the local AI app that works on the words, and what each action uses it for.
 fn writing_assistant(
     ui: &mut egui::Ui,
@@ -269,7 +253,7 @@ fn writing_uses(ui: &mut egui::Ui, palette: &Palette, session: &SettingsSession)
                     .strong()
                     .color(palette.text_primary),
             );
-            for key in shortcut_keys(*action) {
+            for key in action_key_caps(*action) {
                 key_cap(ui, palette, key);
             }
             ui.label(
@@ -306,7 +290,7 @@ fn writing_rows(
                 .hint_text("http://localhost:1234/v1")
                 .desired_width(input_width),
         );
-        let checking = session.tasks.models == ModelsState::Loading;
+        let checking = session.models.is_loading();
         if ui
             .add_enabled(!checking, egui::Button::new("Check connection"))
             .clicked()
@@ -315,11 +299,10 @@ fn writing_rows(
         }
     });
 
-    let address = session.form.assistant_url.trim().to_string();
-    if let Some(line) = session.tasks.models.connection_line(&address) {
+    if let Some(line) = session.models.connection_line() {
         ui.add_space(4.0);
-        let colour = match session.tasks.models {
-            ModelsState::Failed(_) => PROBLEM_COLOUR,
+        let colour = match session.models.state() {
+            ModelsState::Failed { .. } => PROBLEM_COLOUR,
             ModelsState::Loaded(_) => OK_COLOUR,
             _ => palette.text_secondary,
         };
@@ -465,8 +448,7 @@ fn speech_rows(
     );
     row_divider(ui, palette);
 
-    let status = session.key_status;
-    let can_remove = matches!(status, KeyStatus::Saved | KeyStatus::Unreadable);
+    let can_remove = session.can_remove_key();
     ui.label(
         RichText::new("OpenAI key")
             .strong()
@@ -474,7 +456,7 @@ fn speech_rows(
     );
     ui.add(
         egui::Label::new(
-            RichText::new(key_status_text(status))
+            RichText::new(key_status_text(session.key_status))
                 .small()
                 .color(palette.text_secondary),
         )
@@ -517,8 +499,7 @@ fn assistant_row(
     session: &mut SettingsSession,
     services: &Services,
 ) {
-    let listed = session.tasks.models.models().to_vec();
-    let choices = assistant_choices(&listed, &session.form.assistant_model);
+    let choices = session.assistant_choices();
     let refresh = model_row(
         ui,
         palette,
@@ -539,7 +520,7 @@ fn assistant_row(
     if refresh {
         session.refresh_models(services);
     }
-    if let Some(note) = session.tasks.models.list_note() {
+    if let Some(note) = session.models.list_note() {
         ui.add_space(4.0);
         ui.label(RichText::new(note).small().color(palette.text_secondary));
     }
@@ -606,11 +587,9 @@ fn permissions(
     palette: &Palette,
     session: &mut SettingsSession,
     services: &Services,
+    now: Instant,
 ) {
-    let rows = session
-        .permissions
-        .current(&services.permissions, Instant::now())
-        .to_vec();
+    let rows = session.permission_rows(services, now);
     for (idx, row) in rows.iter().enumerate() {
         if idx > 0 {
             row_divider(ui, palette);
@@ -661,28 +640,21 @@ fn footer(
             egui::Layout::top_down(egui::Align::LEFT),
             |ui| {
                 ui.set_max_width(notice_width);
-                match &session.notice {
-                    Some(Notice::Saved) if !session.is_dirty() => {
+                match session.footer_state() {
+                    FooterState::Saved => {
                         status_pill(ui, palette, OK_COLOUR, "Saved");
                     }
-                    Some(Notice::Problem(message)) => {
+                    FooterState::Problem(message) => {
                         ui.add(
                             egui::Label::new(RichText::new(message).color(PROBLEM_COLOUR)).wrap(),
                         );
                     }
-                    _ => {
-                        if let Some(problem) = session.form.address_problem() {
-                            ui.add(
-                                egui::Label::new(RichText::new(problem).color(PROBLEM_COLOUR))
-                                    .wrap(),
-                            );
-                        }
-                    }
+                    FooterState::Idle => {}
                 }
             },
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let enabled = session.can_save() && session.is_dirty();
+            let enabled = session.save_enabled();
             let button = if enabled {
                 primary_button(palette, "Save")
             } else {
@@ -772,7 +744,7 @@ mod tests {
             )),
             ..Default::default()
         };
-        let mut output = ctx.run_ui(input, |ui| draw(ui, session, services));
+        let mut output = ctx.run_ui(input, |ui| draw(ui, session, services, Instant::now()));
         output.textures_delta.clear();
         let mut drawn = Vec::new();
         for clipped in &output.shapes {
@@ -869,7 +841,7 @@ mod tests {
         let under_writing = &drawn[writing..];
         for action in Action::ALL {
             let name = position(under_writing, action.label());
-            let caps = shortcut_keys(action);
+            let caps = action_key_caps(action);
             let used_for = position(under_writing, writing_use(action, true));
             assert!(name < used_for, "{action:?}: {under_writing:?}");
             for (offset, key) in caps.iter().enumerate() {
@@ -976,7 +948,7 @@ mod tests {
             )),
             ..Default::default()
         };
-        let mut output = ctx.run_ui(input, |ui| draw(ui, session, services));
+        let mut output = ctx.run_ui(input, |ui| draw(ui, session, services, Instant::now()));
         output.textures_delta.clear();
         let mut out = Vec::new();
         for clipped in &output.shapes {
@@ -989,7 +961,7 @@ mod tests {
     fn footer_keeps_save_button_inside_min_width_with_long_error() {
         let (services, _probe) = test_services();
         let mut session = SettingsSession::open(&services);
-        session.notice = Some(Notice::Problem(
+        session.notice = Some(crate::model::Notice::Problem(
             "Couldn't save the OpenAI key to the macOS Keychain because access was denied by the user."
                 .into(),
         ));

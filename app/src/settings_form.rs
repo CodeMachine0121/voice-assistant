@@ -1,6 +1,6 @@
 //! Editable copy of `Settings` for the Settings window, and the conversion back.
 use std::fmt;
-use voice_core::{Action, PersonalDictionary, Settings, SpeechProvider, SpeechSettings};
+use voice_core::{Action, PersonalDictionary, Settings, Shortcut, SpeechProvider, SpeechSettings};
 use voice_stt::KeyStatus;
 
 /// The writing assistant row's first choice.
@@ -157,6 +157,21 @@ fn is_on_this_mac(address: &str) -> bool {
     }
 }
 
+/// The keys of a shortcut, one entry per key cap. Every modifier is the right-hand
+/// key, and the caps say so.
+pub fn key_caps(shortcut: Shortcut) -> &'static [&'static str] {
+    match shortcut {
+        Shortcut::TapRightCommand => &["Right ⌘"],
+        Shortcut::TapRightCommandRightShift => &["Right ⌘", "Right ⇧"],
+        Shortcut::RightOptionSpace => &["Right ⌥", "Space"],
+    }
+}
+
+/// The key caps for `action`'s fixed shortcut.
+pub fn action_key_caps(action: Action) -> &'static [&'static str] {
+    key_caps(Shortcut::for_action(action))
+}
+
 /// Where the key for the next dictation comes from, as shown next to the key field.
 pub fn key_status_text(status: KeyStatus) -> &'static str {
     match status {
@@ -211,6 +226,15 @@ pub fn assistant_choices(listed: &[String], current: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_action_shows_its_right_hand_keys() {
+        let caps: Vec<_> = Action::ALL
+            .into_iter()
+            .map(|action| action_key_caps(action).join(" + "))
+            .collect();
+        assert_eq!(caps, ["Right ⌘", "Right ⌘ + Right ⇧", "Right ⌥ + Space"]);
+    }
 
     #[test]
     fn writing_use_says_what_the_writing_model_does_per_action() {

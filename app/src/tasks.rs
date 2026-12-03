@@ -1,25 +1,12 @@
-//! Slow things the Settings window starts (listing the writing assistant models) run on
-//! their own thread and report back over a channel.
+//! Background loader for the local AI app's model list: owns its channel, deduplicates
+//! in-flight refreshes, and remembers which address was queried.
 use crate::wiring::{ModelListFn, RepaintHandle};
-use crossbeam_channel::Sender;
-use std::thread::JoinHandle;
+use crossbeam_channel::{unbounded, Receiver, Sender};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TaskEvent {
-    Models(Result<Vec<String>, String>),
-}
-
-pub fn spawn_list_models(
-    list: ModelListFn,
-    url: String,
-    events: Sender<TaskEvent>,
-    repaint: RepaintHandle,
-) -> JoinHandle<()> {
-    std::thread::spawn(move || {
-        let _ = events.send(TaskEvent::Models(list(&url)));
-        repaint.request();
-    })
-}
+/// Shown in a model list while the local AI app is being asked.
+pub const CHECKING: &str = "Checking…";
+/// Shown in a model list when the local AI app reports nothing to pick.
+pub const NO_MODELS: &str = "No models — open your local AI app and load one";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ModelsState {
@@ -27,17 +14,15 @@ pub enum ModelsState {
     NotLoaded,
     Loading,
     Loaded(Vec<String>),
-    Failed(String),
+    Failed {
+        address: String,
+        error: String,
+    },
 }
 
-/// Shown in a model list while the local AI app is being asked.
-pub const CHECKING: &str = "Checking…";
-/// Shown in a model list when the local AI app reports nothing to pick.
-pub const NO_MODELS: &str = "No models — open your local AI app and load one";
-
 impl ModelsState {
-    /// Result of "Check connection": what the local AI app at `address` answered.
-    pub fn connection_line(&self, address: &str) -> Option<String> {
+    /// Result of "Check connection": what the local AI app answered.
+    pub fn connection_line(&self) -> Option<String> {
         match self {
             ModelsState::NotLoaded => None,
             ModelsState::Loading => Some(CHECKING.to_string()),
@@ -46,7 +31,9 @@ impl ModelsState {
                 1 => "Connected — 1 model available".to_string(),
                 n => format!("Connected — {n} models available"),
             }),
-            ModelsState::Failed(_) => Some(format!("Local AI app not reachable at {address}")),
+            ModelsState::Failed { address, .. } => {
+                Some(format!("Local AI app not reachable at {address}"))
+            }
         }
     }
 
@@ -55,7 +42,7 @@ impl ModelsState {
         match self {
             ModelsState::Loading => Some(CHECKING),
             ModelsState::Loaded(models) if models.is_empty() => Some(NO_MODELS),
-            ModelsState::Failed(_) => Some(NO_MODELS),
+            ModelsState::Failed { .. } => Some(NO_MODELS),
             _ => None,
         }
     }
@@ -68,113 +55,178 @@ impl ModelsState {
     }
 }
 
-/// What the Settings window knows about its background work.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TaskState {
-    pub models: ModelsState,
+struct LoadResult {
+    address: String,
+    outcome: Result<Vec<String>, String>,
 }
 
-impl TaskState {
-    pub fn apply(&mut self, event: TaskEvent) {
-        match event {
-            TaskEvent::Models(Ok(models)) => self.models = ModelsState::Loaded(models),
-            TaskEvent::Models(Err(e)) => self.models = ModelsState::Failed(e),
+/// Self-contained background model-list loader for the Settings window.
+pub struct ModelLoader {
+    state: ModelsState,
+    tx: Sender<LoadResult>,
+    rx: Receiver<LoadResult>,
+}
+
+impl Default for ModelLoader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ModelLoader {
+    pub fn new() -> Self {
+        let (tx, rx) = unbounded();
+        Self {
+            state: ModelsState::NotLoaded,
+            tx,
+            rx,
         }
+    }
+
+    /// Starts fetching models from `url` unless a fetch is already in flight.
+    pub fn refresh(&mut self, list: ModelListFn, url: &str, repaint: RepaintHandle) {
+        if self.is_loading() {
+            return;
+        }
+        let address = url.trim().to_string();
+        self.state = ModelsState::Loading;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let outcome = list(&address);
+            let _ = tx.send(LoadResult { address, outcome });
+            repaint.request();
+        });
+    }
+
+    /// Applies any completed background fetch to the loader state.
+    pub fn poll(&mut self) {
+        for LoadResult { address, outcome } in self.rx.try_iter() {
+            self.state = match outcome {
+                Ok(models) => ModelsState::Loaded(models),
+                Err(error) => ModelsState::Failed { address, error },
+            };
+        }
+    }
+
+    pub fn is_loading(&self) -> bool {
+        matches!(self.state, ModelsState::Loading)
+    }
+
+    pub fn state(&self) -> &ModelsState {
+        &self.state
+    }
+
+    pub fn models(&self) -> &[String] {
+        self.state.models()
+    }
+
+    pub fn connection_line(&self) -> Option<String> {
+        self.state.connection_line()
+    }
+
+    pub fn list_note(&self) -> Option<&'static str> {
+        self.state.list_note()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossbeam_channel::unbounded;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
-    #[test]
-    fn listing_models_reports_the_result() {
-        let (tx, rx) = unbounded();
-        let list: ModelListFn = Arc::new(|url| Ok(vec![format!("m@{url}")]));
-        spawn_list_models(list, "http://x".into(), tx, RepaintHandle::default())
-            .join()
-            .unwrap();
-        assert_eq!(
-            rx.try_iter().collect::<Vec<_>>(),
-            vec![TaskEvent::Models(Ok(vec!["m@http://x".to_string()]))]
-        );
+    fn wait_done(loader: &mut ModelLoader) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while loader.is_loading() {
+            assert!(Instant::now() < deadline, "loader did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+            loader.poll();
+        }
     }
 
     #[test]
-    fn listing_models_reports_a_failure() {
-        let (tx, rx) = unbounded();
-        let list: ModelListFn = Arc::new(|_| Err("refused".to_string()));
-        spawn_list_models(list, String::new(), tx, RepaintHandle::default())
-            .join()
-            .unwrap();
-        assert_eq!(
-            rx.try_iter().collect::<Vec<_>>(),
-            vec![TaskEvent::Models(Err("refused".to_string()))]
-        );
-    }
+    fn loader_fetches_models_and_reports_connected_count() {
+        let mut loader = ModelLoader::new();
+        assert_eq!(loader.connection_line(), None);
+        assert_eq!(loader.list_note(), None);
 
-    #[test]
-    fn a_dropped_receiver_does_not_crash_the_workers() {
-        let (tx, rx) = unbounded();
-        drop(rx);
-        let list: ModelListFn = Arc::new(|_| Ok(vec![]));
-        spawn_list_models(list, String::new(), tx, RepaintHandle::default())
-            .join()
-            .unwrap();
-    }
+        let list: ModelListFn = Arc::new(|url| Ok(vec![format!("m@{url}"), "second".into()]));
+        loader.refresh(list, " http://x:1234/v1 ", RepaintHandle::default());
+        assert!(loader.is_loading());
+        assert_eq!(loader.connection_line().as_deref(), Some(CHECKING));
+        assert_eq!(loader.list_note(), Some(CHECKING));
 
-    #[test]
-    fn connection_line_reports_what_the_local_ai_app_answered() {
-        let line = |s: &ModelsState| s.connection_line("http://localhost:1234/v1");
-        assert_eq!(line(&ModelsState::NotLoaded), None);
-        assert_eq!(line(&ModelsState::Loading).as_deref(), Some("Checking…"));
+        wait_done(&mut loader);
+        assert_eq!(loader.models(), ["m@http://x:1234/v1", "second"]);
         assert_eq!(
-            line(&ModelsState::Loaded(vec!["a".into(), "b".into()])).as_deref(),
+            loader.connection_line().as_deref(),
             Some("Connected — 2 models available")
         );
+        assert_eq!(loader.list_note(), None);
+    }
+
+    #[test]
+    fn loader_remembers_the_queried_address_on_failure() {
+        let mut loader = ModelLoader::new();
+        let list: ModelListFn = Arc::new(|_| Err("refused".into()));
+
+        loader.refresh(list, " http://my-mac:9999/v1 ", RepaintHandle::default());
+        wait_done(&mut loader);
+
         assert_eq!(
-            line(&ModelsState::Loaded(vec!["a".into()])).as_deref(),
+            loader.connection_line().as_deref(),
+            Some("Local AI app not reachable at http://my-mac:9999/v1")
+        );
+        assert_eq!(loader.list_note(), Some(NO_MODELS));
+        assert!(loader.models().is_empty());
+    }
+
+    #[test]
+    fn loader_ignores_duplicate_refresh_while_in_flight() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let list: ModelListFn = Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(40));
+            Ok(vec!["a".into()])
+        });
+        let mut loader = ModelLoader::new();
+
+        loader.refresh(list.clone(), "http://x", RepaintHandle::default());
+        loader.refresh(list, "http://y", RepaintHandle::default());
+        wait_done(&mut loader);
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            loader.connection_line().as_deref(),
             Some("Connected — 1 model available")
         );
+    }
+
+    #[test]
+    fn dropping_the_loader_while_in_flight_does_not_panic() {
+        let list: ModelListFn = Arc::new(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            Ok(vec![])
+        });
+        let mut loader = ModelLoader::new();
+        loader.refresh(list, "http://x", RepaintHandle::default());
+        drop(loader);
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    #[test]
+    fn empty_loaded_list_reports_no_models_available() {
+        let mut loader = ModelLoader::new();
+        let list: ModelListFn = Arc::new(|_| Ok(vec![]));
+        loader.refresh(list, "http://x", RepaintHandle::default());
+        wait_done(&mut loader);
+
         assert_eq!(
-            line(&ModelsState::Loaded(vec![])).as_deref(),
+            loader.connection_line().as_deref(),
             Some("Connected — no models available")
         );
-        assert_eq!(
-            line(&ModelsState::Failed("refused".into())).as_deref(),
-            Some("Local AI app not reachable at http://localhost:1234/v1")
-        );
-    }
-
-    #[test]
-    fn list_note_explains_an_empty_list() {
-        assert_eq!(ModelsState::NotLoaded.list_note(), None);
-        assert_eq!(ModelsState::Loading.list_note(), Some("Checking…"));
-        assert_eq!(
-            ModelsState::Loaded(vec![]).list_note(),
-            Some("No models — open your local AI app and load one")
-        );
-        assert_eq!(
-            ModelsState::Failed("down".into()).list_note(),
-            Some("No models — open your local AI app and load one")
-        );
-        assert_eq!(ModelsState::Loaded(vec!["a".into()]).list_note(), None);
-    }
-
-    #[test]
-    fn models_are_only_listed_when_loaded() {
-        assert!(ModelsState::Loading.models().is_empty());
-        assert_eq!(ModelsState::Loaded(vec!["a".into()]).models(), ["a"]);
-    }
-
-    #[test]
-    fn events_move_the_state() {
-        let mut state = TaskState::default();
-        state.apply(TaskEvent::Models(Ok(vec!["a".into()])));
-        assert_eq!(state.models, ModelsState::Loaded(vec!["a".into()]));
-        state.apply(TaskEvent::Models(Err("e".into())));
-        assert_eq!(state.models, ModelsState::Failed("e".into()));
+        assert_eq!(loader.list_note(), Some(NO_MODELS));
     }
 }

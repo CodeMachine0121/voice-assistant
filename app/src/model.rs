@@ -1,13 +1,13 @@
 //! State of the running app, apart from how it is drawn.
 use crate::focus::FocusRequest;
 use crate::indicator::IndicatorState;
-use crate::permissions_view::PermissionSnapshot;
+use crate::permissions_view::{PermissionRow, PermissionSnapshot};
 use crate::result_popup::{PopupAction, ResultPopupState};
-use crate::settings_form::SettingsForm;
-use crate::tasks::{spawn_list_models, ModelsState, TaskEvent, TaskState};
+use crate::settings_form::{assistant_choices, SettingsForm};
+use crate::tasks::ModelLoader;
 use crate::tray::{tray_appearance, TrayAppearance, TrayCommand};
 use crate::wiring::{SaveError, Services, SettingsChange};
-use crossbeam_channel::{unbounded, Receiver, Sender};
+use crossbeam_channel::Receiver;
 use std::time::{Duration, Instant};
 use voice_core::{History, Settings, Status};
 use voice_stt::KeyStatus;
@@ -41,37 +41,40 @@ pub enum Notice {
     Problem(String),
 }
 
+/// What the Settings footer shows next to the Save button.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FooterState {
+    Idle,
+    Saved,
+    Problem(String),
+}
+
 /// One opening of the Settings window: the form being edited and its background work.
 pub struct SettingsSession {
     pub form: SettingsForm,
     stored: Settings,
     /// Input devices, read when the window opened.
     pub devices: Vec<String>,
-    pub tasks: TaskState,
+    pub models: ModelLoader,
     pub notice: Option<Notice>,
     /// Where the OpenAI key comes from. Read when the window opens and after the key
     /// changes, never per frame: every read may reach the Keychain.
     pub key_status: KeyStatus,
     /// What macOS allows, re-read while the window is open.
     pub permissions: PermissionSnapshot,
-    events_tx: Sender<TaskEvent>,
-    events_rx: Receiver<TaskEvent>,
 }
 
 impl SettingsSession {
     pub fn open(services: &Services) -> Self {
         let stored = services.settings_store.load();
-        let (events_tx, events_rx) = unbounded();
         let mut session = Self {
             form: SettingsForm::from_settings(&stored),
             stored,
             devices: (services.list_input_devices)(),
-            tasks: TaskState::default(),
+            models: ModelLoader::new(),
             notice: None,
             key_status: services.speech_key.status(),
             permissions: PermissionSnapshot::take(&services.permissions, Instant::now()),
-            events_tx,
-            events_rx,
         };
         // The model lists are asked for as soon as the window opens.
         session.refresh_models(services);
@@ -89,24 +92,22 @@ impl SettingsSession {
         options
     }
 
+    /// Writing model choices for the picker, preserving any saved model no longer listed.
+    pub fn assistant_choices(&self) -> Vec<String> {
+        assistant_choices(self.models.models(), &self.form.assistant_model)
+    }
+
     pub fn refresh_models(&mut self, services: &Services) {
-        if self.tasks.models == ModelsState::Loading {
-            return;
-        }
-        self.tasks.models = ModelsState::Loading;
-        spawn_list_models(
+        self.models.refresh(
             services.list_models.clone(),
-            self.form.assistant_url.trim().to_string(),
-            self.events_tx.clone(),
+            &self.form.assistant_url,
             services.repaint.clone(),
         );
     }
 
     /// Takes in what the background work has reported so far.
     pub fn drain_tasks(&mut self) {
-        for event in self.events_rx.try_iter() {
-            self.tasks.apply(event);
-        }
+        self.models.poll();
     }
 
     pub fn can_save(&self) -> bool {
@@ -115,6 +116,34 @@ impl SettingsSession {
 
     pub fn is_dirty(&self) -> bool {
         self.form.is_changed_from(&self.stored)
+    }
+
+    pub fn save_enabled(&self) -> bool {
+        self.can_save() && self.is_dirty()
+    }
+
+    /// Whether the currently stored Keychain entry can be removed from Settings.
+    pub fn can_remove_key(&self) -> bool {
+        matches!(self.key_status, KeyStatus::Saved | KeyStatus::Unreadable)
+    }
+
+    /// Status message or badge shown in the Settings footer.
+    pub fn footer_state(&self) -> FooterState {
+        match &self.notice {
+            Some(Notice::Saved) if !self.is_dirty() => FooterState::Saved,
+            Some(Notice::Problem(message)) => FooterState::Problem(message.clone()),
+            _ => self
+                .form
+                .address_problem()
+                .map_or(FooterState::Idle, |p| FooterState::Problem(p.to_string())),
+        }
+    }
+
+    /// Permission rows refreshed at most once per `permissions_view::RECHECK_EVERY`.
+    pub fn permission_rows(&mut self, services: &Services, now: Instant) -> Vec<PermissionRow> {
+        self.permissions
+            .current(&services.permissions, now)
+            .to_vec()
     }
 
     pub fn save(&mut self, services: &Services) {
@@ -351,8 +380,10 @@ impl AppModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tasks::ModelsState;
     use crate::wiring::testing::{test_services, FocusMove, Probe};
     use chrono::Local;
+    use crossbeam_channel::unbounded;
     use std::sync::Mutex;
     use std::time::Duration;
     use voice_core::{Action, HistoryEntry, Problem, TaskResult};
@@ -381,15 +412,18 @@ mod tests {
         }
     }
 
-    fn wait_for_tasks(session: &mut SettingsSession, done: impl Fn(&TaskState) -> bool) {
+    fn wait_for_models(session: &mut SettingsSession) {
         for _ in 0..200 {
             session.drain_tasks();
-            if done(&session.tasks) {
+            if !session.models.is_loading() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        panic!("background work did not finish: {:?}", session.tasks);
+        panic!(
+            "background work did not finish: {:?}",
+            session.models.state()
+        );
     }
 
     #[test]
@@ -1096,11 +1130,11 @@ mod tests {
         services.list_models =
             std::sync::Arc::new(|_| Ok(vec!["breeze-asr-25".into(), "twil-8b".into()]));
         let mut session = SettingsSession::open(&services);
-        assert_eq!(session.tasks.models, ModelsState::Loading);
-        wait_for_tasks(&mut session, |t| t.models != ModelsState::Loading);
+        assert!(session.models.is_loading());
+        wait_for_models(&mut session);
         assert_eq!(
-            session.tasks.models,
-            ModelsState::Loaded(vec!["breeze-asr-25".into(), "twil-8b".into()])
+            session.models.state(),
+            &ModelsState::Loaded(vec!["breeze-asr-25".into(), "twil-8b".into()])
         );
     }
 
@@ -1114,20 +1148,16 @@ mod tests {
             Err("refused".into())
         });
         let mut session = SettingsSession::open(&services);
-        wait_for_tasks(&mut session, |t| t.models != ModelsState::Loading);
+        wait_for_models(&mut session);
         session.form.assistant_url = " http://my-mac:9999/v1 ".into();
         session.refresh_models(&services);
-        wait_for_tasks(&mut session, |t| t.models != ModelsState::Loading);
+        wait_for_models(&mut session);
         assert_eq!(
             asked.lock().unwrap().last().map(String::as_str),
             Some("http://my-mac:9999/v1")
         );
         assert_eq!(
-            session
-                .tasks
-                .models
-                .connection_line(session.form.assistant_url.trim())
-                .as_deref(),
+            session.models.connection_line().as_deref(),
             Some("Local AI app not reachable at http://my-mac:9999/v1")
         );
     }
@@ -1136,14 +1166,41 @@ mod tests {
     fn refreshing_lists_the_models_again() {
         let (services, _probe) = test_services();
         let mut session = SettingsSession::open(&services);
-        wait_for_tasks(&mut session, |t| t.models != ModelsState::Loading);
+        wait_for_models(&mut session);
         session.refresh_models(&services);
-        assert_eq!(session.tasks.models, ModelsState::Loading);
-        wait_for_tasks(&mut session, |t| t.models != ModelsState::Loading);
+        assert!(session.models.is_loading());
+        wait_for_models(&mut session);
         assert_eq!(
-            session.tasks.models,
-            ModelsState::Loaded(vec!["model-a".into()])
+            session.models.state(),
+            &ModelsState::Loaded(vec!["model-a".into()])
         );
+    }
+
+    #[test]
+    fn footer_state_and_key_removal_follow_session_rules() {
+        let (services, _probe) = test_services();
+        let mut session = SettingsSession::open(&services);
+        assert_eq!(session.footer_state(), FooterState::Idle);
+        assert!(!session.save_enabled());
+        assert!(!session.can_remove_key());
+
+        session.form.assistant_url = "  ".into();
+        assert_eq!(
+            session.footer_state(),
+            FooterState::Problem("Enter the local AI app address.".into())
+        );
+        assert!(!session.save_enabled());
+
+        session.form.assistant_url = "http://localhost:1234/v1".into();
+        session.form.cleanup_enabled = false;
+        assert!(session.save_enabled());
+        session.save(&services);
+        assert_eq!(session.footer_state(), FooterState::Saved);
+        assert!(!session.save_enabled());
+
+        session.form.new_key = "sk-test".into();
+        session.save(&services);
+        assert!(session.can_remove_key());
     }
 
     #[test]
@@ -1286,13 +1343,17 @@ mod tests {
 
     #[test]
     fn refreshing_twice_while_loading_starts_one_request() {
-        let (services, _probe) = test_services();
+        let (mut services, _probe) = test_services();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        services.list_models = std::sync::Arc::new(move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(40));
+            Ok(vec!["model-a".into()])
+        });
         let mut session = SettingsSession::open(&services);
-        wait_for_tasks(&mut session, |t| t.models != ModelsState::Loading);
-        session.tasks.models = ModelsState::Loading;
         session.refresh_models(&services);
-        std::thread::sleep(Duration::from_millis(50));
-        session.drain_tasks();
-        assert_eq!(session.tasks.models, ModelsState::Loading);
+        wait_for_models(&mut session);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

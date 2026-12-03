@@ -8,7 +8,6 @@ mod model;
 mod permissions_view;
 mod result_popup;
 mod settings_form;
-mod shortcut_names;
 mod tasks;
 mod tray;
 mod ui;
