@@ -291,7 +291,10 @@ pub fn build() -> Services {
     );
     // The service keeps retrying until macOS allows the listener, so granting the
     // permission later takes effect without a restart.
-    let shortcuts = Arc::new(ShortcutService::spawn(engine.shortcuts.clone()));
+    let shortcuts = Arc::new(ShortcutService::spawn(
+        engine.shortcuts.clone(),
+        Arc::clone(&engine.listening),
+    ));
     if !MacPermissions::accessibility_granted() {
         // Pasting into other apps needs it; macOS's prompt also lists the app.
         MacPermissions::prompt_accessibility();

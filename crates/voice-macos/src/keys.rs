@@ -97,13 +97,15 @@ pub trait Surroundings {
     fn secure_input(&self) -> bool;
     /// Process id of the frontmost application, `None` when unknown.
     fn frontmost_app(&self) -> Option<i32>;
+    /// Whether the dictation engine is currently listening for speech.
+    fn is_listening(&self) -> bool;
 }
 
 /// What one input means, and whether the front app must not see it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KeyDecision {
     pub event: Option<ShortcutEvent>,
-    /// Drop the input instead of passing it on (the Space of a combo shortcut).
+    /// Drop the input instead of passing it on (combo Space or Escape while listening).
     pub consume: bool,
 }
 
@@ -169,6 +171,8 @@ pub struct KeyInterpreter {
     chord_app: Option<i32>,
     /// The Space of a combo is down: its repeats and its release are swallowed.
     swallowing_space: bool,
+    /// Escape was pressed while listening: its repeats and its release are swallowed.
+    swallowing_escape: bool,
 }
 
 impl Default for KeyInterpreter {
@@ -187,6 +191,7 @@ impl KeyInterpreter {
             chord_secure: false,
             chord_app: None,
             swallowing_space: false,
+            swallowing_escape: false,
         }
     }
 
@@ -200,7 +205,7 @@ impl KeyInterpreter {
                 self.interrupt();
                 KeyDecision::PASS
             }
-            KeyKind::Down => self.key_down(input),
+            KeyKind::Down => self.key_down(input, around),
             KeyKind::Up => self.key_up(input),
         }
     }
@@ -245,7 +250,7 @@ impl KeyInterpreter {
         Some(ShortcutEvent::ActionTapped(action))
     }
 
-    fn key_down(&mut self, input: KeyInput) -> KeyDecision {
+    fn key_down(&mut self, input: KeyInput, around: &dyn Surroundings) -> KeyDecision {
         self.interrupt();
         if input.keycode == keycode::SPACE {
             if self.swallowing_space && input.autorepeat {
@@ -267,11 +272,19 @@ impl KeyInterpreter {
             self.swallowing_space = false;
             return KeyDecision::PASS;
         }
-        if input.keycode == keycode::ESCAPE && !input.autorepeat {
-            return KeyDecision {
-                event: Some(ShortcutEvent::EscapePressed),
-                consume: false,
-            };
+        if input.keycode == keycode::ESCAPE {
+            if self.swallowing_escape && input.autorepeat {
+                return KeyDecision::SWALLOW;
+            }
+            if !input.autorepeat && around.is_listening() {
+                self.swallowing_escape = true;
+                return KeyDecision {
+                    event: Some(ShortcutEvent::EscapePressed),
+                    consume: true,
+                };
+            }
+            self.swallowing_escape = false;
+            return KeyDecision::PASS;
         }
         KeyDecision::PASS
     }
@@ -279,6 +292,10 @@ impl KeyInterpreter {
     fn key_up(&mut self, input: KeyInput) -> KeyDecision {
         if input.keycode == keycode::SPACE && self.swallowing_space {
             self.swallowing_space = false;
+            return KeyDecision::SWALLOW;
+        }
+        if input.keycode == keycode::ESCAPE && self.swallowing_escape {
+            self.swallowing_escape = false;
             return KeyDecision::SWALLOW;
         }
         KeyDecision::PASS
@@ -319,6 +336,9 @@ mod tests {
         }
         fn frontmost_app(&self) -> Option<i32> {
             Some(100)
+        }
+        fn is_listening(&self) -> bool {
+            false
         }
     }
 
@@ -748,49 +768,137 @@ mod tests {
         assert_eq!(produced, [ActionTapped(AskAi)]);
     }
 
+    /// A quiet system whose listening flag can be toggled mid-sequence.
+    struct Listening(std::cell::Cell<bool>);
+
+    impl Listening {
+        fn new(active: bool) -> Self {
+            Self(std::cell::Cell::new(active))
+        }
+        fn set(&self, active: bool) {
+            self.0.set(active);
+        }
+    }
+
+    impl Surroundings for Listening {
+        fn secure_input(&self) -> bool {
+            false
+        }
+        fn frontmost_app(&self) -> Option<i32> {
+            Some(100)
+        }
+        fn is_listening(&self) -> bool {
+            self.0.get()
+        }
+    }
+
     // --- Escape and unrelated input ------------------------------------------
 
     #[test]
-    fn escape_cancels_and_is_passed_on() {
+    fn escape_while_listening_cancels_and_swallows_press_and_release() {
         let mut keys = KeyInterpreter::new();
+        let around = Listening::new(true);
 
-        let decided = feed(&mut keys, down(keycode::ESCAPE, 0));
+        let down_decision = keys.on_key(down(keycode::ESCAPE, 0), &around);
+        let up_decision = keys.on_key(up(keycode::ESCAPE, 0), &around);
 
         assert_eq!(
-            decided,
+            down_decision,
             KeyDecision {
                 event: Some(EscapePressed),
-                consume: false,
+                consume: true,
             }
         );
+        assert_eq!(up_decision, KeyDecision::SWALLOW);
     }
 
     #[test]
-    fn escape_while_holding_right_command_cancels_and_is_not_a_tap() {
+    fn holding_escape_across_cancel_swallows_repeats_and_release_then_passes_next_press() {
         let mut keys = KeyInterpreter::new();
+        let around = Listening::new(true);
 
-        let produced = events(
-            &mut keys,
-            &[
-                flags_changed(RIGHT_COMMAND, R_CMD),
-                down(keycode::ESCAPE, R_CMD),
-                flags_changed(RIGHT_COMMAND, 0),
-            ],
+        let first_down = keys.on_key(down(keycode::ESCAPE, 0), &around);
+        around.set(false);
+        let repeat_one = keys.on_key(repeat(keycode::ESCAPE, 0), &around);
+        let repeat_two = keys.on_key(repeat(keycode::ESCAPE, 0), &around);
+        let first_up = keys.on_key(up(keycode::ESCAPE, 0), &around);
+        let next_down = keys.on_key(down(keycode::ESCAPE, 0), &around);
+        let next_up = keys.on_key(up(keycode::ESCAPE, 0), &around);
+
+        assert_eq!(
+            first_down,
+            KeyDecision {
+                event: Some(EscapePressed),
+                consume: true,
+            }
         );
-
-        assert_eq!(produced, [EscapePressed]);
+        assert_eq!(repeat_one, KeyDecision::SWALLOW);
+        assert_eq!(repeat_two, KeyDecision::SWALLOW);
+        assert_eq!(first_up, KeyDecision::SWALLOW);
+        assert_eq!(next_down, KeyDecision::PASS);
+        assert_eq!(next_up, KeyDecision::PASS);
     }
 
     #[test]
-    fn auto_repeat_and_release_of_escape_are_ignored() {
+    fn escape_while_not_listening_passes_through_without_cancelling() {
         let mut keys = KeyInterpreter::new();
 
         let decided = decisions(
             &mut keys,
-            &[repeat(keycode::ESCAPE, 0), up(keycode::ESCAPE, 0)],
+            &[
+                down(keycode::ESCAPE, 0),
+                repeat(keycode::ESCAPE, 0),
+                up(keycode::ESCAPE, 0),
+            ],
         );
 
-        assert_eq!(decided, [KeyDecision::PASS; 2]);
+        assert_eq!(decided, [KeyDecision::PASS; 3]);
+    }
+
+    #[test]
+    fn escape_while_listening_and_holding_right_command_cancels_and_interrupts_tap() {
+        let mut keys = KeyInterpreter::new();
+        let around = Listening::new(true);
+
+        let decided: Vec<KeyDecision> = [
+            flags_changed(RIGHT_COMMAND, R_CMD),
+            down(keycode::ESCAPE, R_CMD),
+            up(keycode::ESCAPE, R_CMD),
+            flags_changed(RIGHT_COMMAND, 0),
+        ]
+        .into_iter()
+        .map(|input| keys.on_key(input, &around))
+        .collect();
+
+        assert_eq!(
+            decided,
+            [
+                KeyDecision::PASS,
+                KeyDecision {
+                    event: Some(EscapePressed),
+                    consume: true,
+                },
+                KeyDecision::SWALLOW,
+                KeyDecision::PASS,
+            ]
+        );
+    }
+
+    #[test]
+    fn escape_while_not_listening_and_holding_right_command_passes_and_interrupts_tap() {
+        let mut keys = KeyInterpreter::new();
+
+        let decided = decisions(
+            &mut keys,
+            &[
+                flags_changed(RIGHT_COMMAND, R_CMD),
+                down(keycode::ESCAPE, R_CMD),
+                up(keycode::ESCAPE, R_CMD),
+                flags_changed(RIGHT_COMMAND, 0),
+            ],
+        );
+
+        assert_eq!(decided, [KeyDecision::PASS; 4]);
     }
 
     #[test]
@@ -846,6 +954,9 @@ mod tests {
             let app = self.app[self.phase()];
             self.asked.set(self.asked.get() + 1);
             app
+        }
+        fn is_listening(&self) -> bool {
+            false
         }
     }
 
