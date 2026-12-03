@@ -3,6 +3,7 @@
 //! the front.
 
 mod activation;
+mod clipboard;
 mod keychain;
 pub mod keys;
 mod paste;
