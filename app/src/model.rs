@@ -1,5 +1,6 @@
 //! State of the running app, apart from how it is drawn.
 use crate::focus::FocusRequest;
+use crate::history_view::HistoryViewModel;
 use crate::indicator::IndicatorState;
 use crate::permissions_view::{PermissionRow, PermissionSnapshot};
 use crate::result_popup::{PopupAction, ResultPopupState};
@@ -197,6 +198,7 @@ pub struct AppModel {
     pub result_popup: ResultPopupState,
     /// Last loaded history, shown by the History window.
     pub history: History,
+    pub history_view: HistoryViewModel,
     pub history_open: bool,
     pub settings: Option<SettingsSession>,
     /// The Settings window should come to the front.
@@ -212,6 +214,7 @@ impl AppModel {
             indicator: IndicatorState::new(now),
             result_popup: ResultPopupState::default(),
             history: History::default(),
+            history_view: HistoryViewModel::default(),
             history_open: false,
             settings: None,
             settings_focus: FocusRequest::default(),

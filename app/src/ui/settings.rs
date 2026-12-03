@@ -12,7 +12,7 @@ use crate::ui::theme::{
     card_frame, inset_frame, primary_button, row_divider, status_pill, subtle_button,
     toggle_switch, Palette,
 };
-use crate::ui::{action_colour, follow_focus, OK_COLOUR, PROBLEM_COLOUR};
+use crate::ui::{action_colour, show_window, OK_COLOUR, PROBLEM_COLOUR};
 use crate::wiring::Services;
 use eframe::egui::{
     self, ComboBox, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit,
@@ -37,26 +37,22 @@ pub fn show(
         .with_title("Voice Assistant Settings")
         .with_inner_size([600.0, 760.0])
         .with_min_inner_size([480.0, 440.0]);
-    let mut closed = false;
-    ctx.show_viewport_immediate(id(), builder, |ui, _| {
-        if ui.ctx().input(|i| i.viewport().close_requested()) {
-            closed = true;
-        }
-        follow_focus(ui.ctx(), closed, focus, now);
+    show_window(ctx, id(), builder, focus, now, |ui, palette| {
         session.drain_tasks();
-        let palette = Palette::from_ui(ui);
-        egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(palette.canvas))
-            .show(ui, |ui| draw(ui, session, services, now));
+        draw(ui, palette, session, services, now);
         // Permission status changes outside the app; look again now and then.
         ui.ctx()
             .request_repaint_after(permissions_view::RECHECK_EVERY);
-    });
-    closed
+    })
 }
 
-fn draw(ui: &mut egui::Ui, session: &mut SettingsSession, services: &Services, now: Instant) {
-    let palette = Palette::from_ui(ui);
+fn draw(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    session: &mut SettingsSession,
+    services: &Services,
+    now: Instant,
+) {
     egui::Panel::bottom("settings_footer")
         .frame(
             Frame::NONE
@@ -64,7 +60,7 @@ fn draw(ui: &mut egui::Ui, session: &mut SettingsSession, services: &Services, n
                 .stroke(Stroke::new(1.0, palette.card_border))
                 .inner_margin(Margin::symmetric(20, 12)),
         )
-        .show(ui, |ui| footer(ui, &palette, session, services));
+        .show(ui, |ui| footer(ui, palette, session, services));
 
     ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -72,23 +68,21 @@ fn draw(ui: &mut egui::Ui, session: &mut SettingsSession, services: &Services, n
             Frame::NONE
                 .inner_margin(Margin::symmetric(20, 16))
                 .show(ui, |ui| {
-                    section(ui, &palette, "Shortcuts", None, |ui| {
-                        shortcuts(ui, &palette)
+                    section(ui, palette, "Shortcuts", None, |ui| shortcuts(ui, palette));
+                    section(ui, palette, SPEECH_GROUP, Some(SPEECH_PURPOSE), |ui| {
+                        speech_rows(ui, palette, session, services)
                     });
-                    section(ui, &palette, SPEECH_GROUP, Some(SPEECH_PURPOSE), |ui| {
-                        speech_rows(ui, &palette, session, services)
+                    section(ui, palette, WRITING_GROUP, Some(WRITING_PURPOSE), |ui| {
+                        writing_assistant(ui, palette, session, services)
                     });
-                    section(ui, &palette, WRITING_GROUP, Some(WRITING_PURPOSE), |ui| {
-                        writing_assistant(ui, &palette, session, services)
+                    section(ui, palette, "Microphone", None, |ui| {
+                        microphone(ui, palette, session)
                     });
-                    section(ui, &palette, "Microphone", None, |ui| {
-                        microphone(ui, &palette, session)
+                    section(ui, palette, "Dictionary", None, |ui| {
+                        dictionary(ui, palette, session)
                     });
-                    section(ui, &palette, "Dictionary", None, |ui| {
-                        dictionary(ui, &palette, session)
-                    });
-                    section(ui, &palette, "Permissions", None, |ui| {
-                        permissions(ui, &palette, session, services, now)
+                    section(ui, palette, "Permissions", None, |ui| {
+                        permissions(ui, palette, session, services, now)
                     });
                 });
         });
@@ -744,7 +738,10 @@ mod tests {
             )),
             ..Default::default()
         };
-        let mut output = ctx.run_ui(input, |ui| draw(ui, session, services, Instant::now()));
+        let mut output = ctx.run_ui(input, |ui| {
+            let palette = Palette::from_ui(ui);
+            draw(ui, &palette, session, services, Instant::now());
+        });
         output.textures_delta.clear();
         let mut drawn = Vec::new();
         for clipped in &output.shapes {
@@ -948,7 +945,10 @@ mod tests {
             )),
             ..Default::default()
         };
-        let mut output = ctx.run_ui(input, |ui| draw(ui, session, services, Instant::now()));
+        let mut output = ctx.run_ui(input, |ui| {
+            let palette = Palette::from_ui(ui);
+            draw(ui, &palette, session, services, Instant::now());
+        });
         output.textures_delta.clear();
         let mut out = Vec::new();
         for clipped in &output.shapes {

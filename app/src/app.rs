@@ -85,6 +85,7 @@ impl eframe::App for VoiceApp {
             && ui::history::show(
                 &ctx,
                 &self.model.history,
+                &mut self.model.history_view,
                 &mut self.model.history_focus,
                 now,
             )

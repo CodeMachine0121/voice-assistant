@@ -1,26 +1,146 @@
-//! Rows for the History window.
+//! View-model for the History window: row projection, search/action filtering,
+//! entry identity, and copied-badge expiry.
+use crate::result_popup::COPIED_FEEDBACK;
+use crate::settings_form::action_key_caps;
 use chrono::{DateTime, Local};
-use voice_core::{Action, History};
+use std::time::{Duration, Instant};
+use voice_core::{Action, History, HistoryEntry};
 
 pub const EMPTY_TEXT: &str = "No dictations yet.";
 /// Longest stretch of the original text an Edit entry shows.
 pub const ORIGINAL_PREVIEW_CHARS: usize = 120;
 
+/// Stable identity for one history entry so UI feedback stays attached when new
+/// entries arrive at the top of the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryKey {
+    at: DateTime<Local>,
+    action: Action,
+    result: String,
+}
+
+impl EntryKey {
+    pub fn from_entry(entry: &HistoryEntry) -> Self {
+        Self {
+            at: entry.at,
+            action: entry.action,
+            result: entry.polished.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryRow {
+    pub key: EntryKey,
     pub time: String,
     pub action: Action,
     /// Text of the action chip.
     pub chip: &'static str,
     /// What the action wrote; Copy copies this.
     pub result: String,
-    /// Edit: the spoken instruction.
+    /// Ask AI: the spoken instruction.
     pub instruction: Option<String>,
-    /// Edit: the selected text before the change, shortened for display.
+    /// Ask AI: the selected text before the change, shortened for display.
     pub original: Option<String>,
     /// Dictate and English: the heard words, when they say something the result
     /// does not (otherwise the window shows the text only once).
     pub heard: Option<String>,
+}
+
+impl HistoryRow {
+    fn matches(&self, filter: Option<Action>, normalized_query: &str) -> bool {
+        if let Some(action) = filter {
+            if self.action != action {
+                return false;
+            }
+        }
+        if normalized_query.is_empty() {
+            return true;
+        }
+        self.result.to_lowercase().contains(normalized_query)
+            || self
+                .instruction
+                .as_ref()
+                .is_some_and(|s| s.to_lowercase().contains(normalized_query))
+            || self
+                .original
+                .as_ref()
+                .is_some_and(|s| s.to_lowercase().contains(normalized_query))
+            || self
+                .heard
+                .as_ref()
+                .is_some_and(|s| s.to_lowercase().contains(normalized_query))
+    }
+}
+
+/// Interactive state of the History window: search query, action filter, and copied badge.
+#[derive(Debug, Clone, Default)]
+pub struct HistoryViewModel {
+    pub query: String,
+    pub filter: Option<Action>,
+    copied: Option<(EntryKey, Instant)>,
+}
+
+impl HistoryViewModel {
+    /// Clears an expired copied badge and returns how soon the active badge expires, if any.
+    pub fn poll_copied(&mut self, now: Instant) -> Option<Duration> {
+        let (_, at) = self.copied.as_ref()?;
+        let elapsed = now.saturating_duration_since(*at);
+        if elapsed >= COPIED_FEEDBACK {
+            self.copied = None;
+            None
+        } else {
+            Some(COPIED_FEEDBACK.saturating_sub(elapsed))
+        }
+    }
+
+    /// Rows matching the current search query and action filter, newest first.
+    pub fn filtered_rows(&self, history: &History) -> Vec<HistoryRow> {
+        let normalized_query = self.query.trim().to_lowercase();
+        rows(history)
+            .into_iter()
+            .filter(|row| row.matches(self.filter, &normalized_query))
+            .collect()
+    }
+
+    /// Toggles `action` as the active filter (clicking the selected chip clears it).
+    pub fn toggle_filter(&mut self, action: Action) {
+        self.filter = if self.filter == Some(action) {
+            None
+        } else {
+            Some(action)
+        };
+    }
+
+    pub fn clear_filters(&mut self) {
+        self.query.clear();
+        self.filter = None;
+    }
+
+    /// Marks `key` as copied at `now` and returns how long the confirmation badge stays shown.
+    pub fn mark_copied(&mut self, key: EntryKey, now: Instant) -> Duration {
+        self.copied = Some((key, now));
+        COPIED_FEEDBACK
+    }
+
+    pub fn is_copied(&self, key: &EntryKey) -> bool {
+        self.copied.as_ref().is_some_and(|(k, _)| k == key)
+    }
+
+    /// Hint shown under the empty-history message, derived from the Dictate shortcut.
+    pub fn empty_hint() -> String {
+        format!(
+            "Tap {} anywhere to start dictating.",
+            action_key_caps(Action::Dictate).join(" + ")
+        )
+    }
+
+    pub fn count_label(count: usize) -> String {
+        match count {
+            1 => "1 entry".to_string(),
+            n => format!("{n} entries"),
+        }
+    }
 }
 
 pub fn format_time(at: &DateTime<Local>) -> String {
@@ -45,6 +165,7 @@ pub fn rows(history: &History) -> Vec<HistoryRow> {
         .map(|e| {
             let ask_ai = e.action == Action::AskAi;
             HistoryRow {
+                key: EntryKey::from_entry(e),
                 time: format_time(&e.at),
                 action: e.action,
                 chip: e.action.label(),
@@ -89,6 +210,10 @@ mod tests {
     fn empty_history_has_no_rows() {
         assert!(rows(&History::default()).is_empty());
         assert_eq!(EMPTY_TEXT, "No dictations yet.");
+        assert_eq!(
+            HistoryViewModel::empty_hint(),
+            "Tap Right ⌘ anywhere to start dictating."
+        );
     }
 
     #[test]
@@ -175,5 +300,50 @@ mod tests {
     fn an_original_of_exactly_the_limit_is_kept_whole() {
         let original = "a".repeat(ORIGINAL_PREVIEW_CHARS);
         assert_eq!(truncate(&original, ORIGINAL_PREVIEW_CHARS), original);
+    }
+
+    #[test]
+    fn view_model_filters_by_action_and_case_insensitive_query() {
+        let history = History::from(vec![
+            entry(10, "um hello world", "Hello World"),
+            ask_ai("summarize", Some("notes"), "Short summary."),
+        ]);
+        let mut vm = HistoryViewModel::default();
+        assert_eq!(vm.filtered_rows(&history).len(), 2);
+
+        vm.query = "  UM HELLO ".into();
+        let matched = vm.filtered_rows(&history);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].result, "Hello World");
+
+        vm.toggle_filter(Action::AskAi);
+        assert!(vm.filtered_rows(&history).is_empty());
+
+        vm.clear_filters();
+        assert_eq!(vm.filtered_rows(&history).len(), 2);
+        assert_eq!(HistoryViewModel::count_label(1), "1 entry");
+        assert_eq!(HistoryViewModel::count_label(2), "2 entries");
+    }
+
+    #[test]
+    fn view_model_tracks_copied_entry_identity_and_expiry() {
+        let now = Instant::now();
+        let older = entry(9, "first", "First.");
+        let newer = entry(10, "second", "Second.");
+        let older_key = EntryKey::from_entry(&older);
+        let newer_key = EntryKey::from_entry(&newer);
+        let mut vm = HistoryViewModel::default();
+
+        assert_eq!(vm.poll_copied(now), None);
+        assert_eq!(vm.mark_copied(older_key.clone(), now), COPIED_FEEDBACK);
+        assert!(vm.is_copied(&older_key));
+        assert!(!vm.is_copied(&newer_key));
+
+        let remaining = vm.poll_copied(now + Duration::from_millis(200)).unwrap();
+        assert_eq!(remaining, COPIED_FEEDBACK - Duration::from_millis(200));
+        assert!(vm.is_copied(&older_key));
+
+        assert_eq!(vm.poll_copied(now + COPIED_FEEDBACK), None);
+        assert!(!vm.is_copied(&older_key));
     }
 }

@@ -1,36 +1,16 @@
 //! The History window.
 use crate::focus::FocusRequest;
-use crate::history_view::{rows, HistoryRow, EMPTY_TEXT};
+use crate::history_view::{HistoryRow, HistoryViewModel, EMPTY_TEXT};
 use crate::ui::theme::{
     card_frame, filter_chip, inset_frame, left_accent_bar, status_pill, subtle_button, Palette,
 };
-use crate::ui::{action_colour, follow_focus, OK_COLOUR};
+use crate::ui::{action_colour, show_window, OK_COLOUR};
 use eframe::egui::{
     self, CornerRadius, Frame, Margin, RichText, ScrollArea, Sense, Stroke, TextEdit, Vec2,
     ViewportBuilder, ViewportId,
 };
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use voice_core::{Action, History};
-
-const COPIED_FEEDBACK: Duration = Duration::from_millis(1500);
-
-#[derive(Clone, PartialEq, Eq)]
-struct EntryKey {
-    at: chrono::DateTime<chrono::Local>,
-    action: Action,
-    result: String,
-}
-
-#[derive(Clone, Default)]
-struct HistoryUiState {
-    query: String,
-    filter: Option<Action>,
-    copied: Option<(EntryKey, Instant)>,
-}
-
-fn state_id() -> egui::Id {
-    egui::Id::NULL.with("history_ui_state")
-}
 
 pub fn id() -> ViewportId {
     ViewportId::from_hash_of("history")
@@ -40,6 +20,7 @@ pub fn id() -> ViewportId {
 pub fn show(
     ctx: &egui::Context,
     history: &History,
+    view_model: &mut HistoryViewModel,
     focus: &mut FocusRequest,
     now: Instant,
 ) -> bool {
@@ -47,59 +28,28 @@ pub fn show(
         .with_title("Dictation History")
         .with_inner_size([560.0, 620.0])
         .with_min_inner_size([400.0, 300.0]);
-    let mut closed = false;
-    ctx.show_viewport_immediate(id(), builder, |ui, _| {
-        if ui.ctx().input(|i| i.viewport().close_requested()) {
-            closed = true;
-        }
-        follow_focus(ui.ctx(), closed, focus, now);
-        let palette = Palette::from_ui(ui);
-        egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(palette.canvas))
-            .show(ui, |ui| draw(ui, &palette, history, now));
-    });
-    closed
+    show_window(ctx, id(), builder, focus, now, |ui, palette| {
+        draw(ui, palette, history, view_model, now);
+    })
 }
 
-fn draw(ui: &mut egui::Ui, palette: &Palette, history: &History, now: Instant) {
-    let all_rows = rows(history);
-    if all_rows.is_empty() {
+fn draw(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    history: &History,
+    view_model: &mut HistoryViewModel,
+    now: Instant,
+) {
+    if history.entries().is_empty() {
         empty_state(ui, palette);
         return;
     }
 
-    let state_id = state_id();
-    let mut state = ui
-        .ctx()
-        .data_mut(|d| d.get_temp::<HistoryUiState>(state_id))
-        .unwrap_or_default();
-
-    // Expire copied badge after feedback duration.
-    if let Some((_, at)) = &state.copied {
-        let elapsed = now.saturating_duration_since(*at);
-        if elapsed >= COPIED_FEEDBACK {
-            state.copied = None;
-        } else {
-            ui.ctx()
-                .request_repaint_after(COPIED_FEEDBACK.saturating_sub(elapsed));
-        }
+    if let Some(remaining) = view_model.poll_copied(now) {
+        ui.ctx().request_repaint_after(remaining);
     }
 
-    let normalized_query = normalize_query(&state.query);
-    let keys: Vec<EntryKey> = history
-        .entries()
-        .iter()
-        .map(|e| EntryKey {
-            at: e.at,
-            action: e.action,
-            result: e.polished.clone(),
-        })
-        .collect();
-    let filtered: Vec<(&EntryKey, &HistoryRow)> = keys
-        .iter()
-        .zip(all_rows.iter())
-        .filter(|(_, row)| matches_filter_normalized(row, state.filter, &normalized_query))
-        .collect();
+    let filtered = view_model.filtered_rows(history);
 
     // Top header with search bar and action filter chips.
     egui::Panel::top("history_header")
@@ -111,13 +61,17 @@ fn draw(ui: &mut egui::Ui, palette: &Palette, history: &History, now: Instant) {
         )
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let clear_width = if state.query.is_empty() { 0.0 } else { 36.0 };
+                let clear_width = if view_model.query.is_empty() {
+                    0.0
+                } else {
+                    36.0
+                };
                 ui.add(
-                    TextEdit::singleline(&mut state.query)
+                    TextEdit::singleline(&mut view_model.query)
                         .hint_text("Search dictations…")
                         .desired_width((ui.available_width() - clear_width).max(120.0)),
                 );
-                if !state.query.is_empty() {
+                if !view_model.query.is_empty() {
                     let clear_btn =
                         egui::Button::new(RichText::new("×").small().color(palette.text_primary))
                             .fill(palette.control_bg)
@@ -125,28 +79,24 @@ fn draw(ui: &mut egui::Ui, palette: &Palette, history: &History, now: Instant) {
                             .corner_radius(CornerRadius::same(6))
                             .min_size(Vec2::new(26.0, 26.0));
                     if ui.add(clear_btn).on_hover_text("Clear search").clicked() {
-                        state.query.clear();
+                        view_model.query.clear();
                     }
                 }
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if filter_chip(ui, palette, "All", state.filter.is_none()).clicked() {
-                    state.filter = None;
+                if filter_chip(ui, palette, "All", view_model.filter.is_none()).clicked() {
+                    view_model.filter = None;
                 }
                 for action in Action::ALL {
-                    let selected = state.filter == Some(action);
+                    let selected = view_model.filter == Some(action);
                     if filter_chip(ui, palette, action.label(), selected).clicked() {
-                        state.filter = if selected { None } else { Some(action) };
+                        view_model.toggle_filter(action);
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let count_text = match filtered.len() {
-                        1 => "1 entry".to_string(),
-                        n => format!("{n} entries"),
-                    };
                     ui.label(
-                        RichText::new(count_text)
+                        RichText::new(HistoryViewModel::count_label(filtered.len()))
                             .small()
                             .color(palette.text_secondary),
                     );
@@ -155,7 +105,7 @@ fn draw(ui: &mut egui::Ui, palette: &Palette, history: &History, now: Instant) {
         });
 
     if filtered.is_empty() {
-        no_matches_state(ui, palette, &mut state);
+        no_matches_state(ui, palette, view_model);
     } else {
         ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -163,12 +113,12 @@ fn draw(ui: &mut egui::Ui, palette: &Palette, history: &History, now: Instant) {
                 Frame::NONE
                     .inner_margin(Margin::symmetric(18, 14))
                     .show(ui, |ui| {
-                        for (pos, (key, row)) in filtered.iter().enumerate() {
-                            let is_copied = state.copied.as_ref().is_some_and(|(k, _)| k == *key);
+                        for (pos, row) in filtered.iter().enumerate() {
+                            let is_copied = view_model.is_copied(&row.key);
                             if entry_card(ui, palette, row, is_copied) {
                                 ui.ctx().copy_text(row.result.clone());
-                                state.copied = Some(((*key).clone(), now));
-                                ui.ctx().request_repaint_after(COPIED_FEEDBACK);
+                                let feedback = view_model.mark_copied(row.key.clone(), now);
+                                ui.ctx().request_repaint_after(feedback);
                             }
                             if pos + 1 < filtered.len() {
                                 ui.add_space(10.0);
@@ -177,8 +127,6 @@ fn draw(ui: &mut egui::Ui, palette: &Palette, history: &History, now: Instant) {
                     });
             });
     }
-
-    ui.ctx().data_mut(|d| d.insert_temp(state_id, state));
 }
 
 fn entry_card(ui: &mut egui::Ui, palette: &Palette, row: &HistoryRow, copied: bool) -> bool {
@@ -294,14 +242,14 @@ fn empty_state(ui: &mut egui::Ui, palette: &Palette) {
         );
         ui.add_space(4.0);
         ui.label(
-            RichText::new("Hold Right ⌘ anywhere to start dictating.")
+            RichText::new(HistoryViewModel::empty_hint())
                 .small()
                 .color(palette.text_secondary),
         );
     });
 }
 
-fn no_matches_state(ui: &mut egui::Ui, palette: &Palette, state: &mut HistoryUiState) {
+fn no_matches_state(ui: &mut egui::Ui, palette: &Palette, view_model: &mut HistoryViewModel) {
     let top_pad = ((ui.available_height() - 64.0) * 0.44).max(24.0);
     ui.vertical_centered(|ui| {
         ui.add_space(top_pad);
@@ -313,74 +261,16 @@ fn no_matches_state(ui: &mut egui::Ui, palette: &Palette, state: &mut HistoryUiS
         );
         ui.add_space(8.0);
         if subtle_button(ui, palette, "Clear filters").clicked() {
-            state.query.clear();
-            state.filter = None;
+            view_model.clear_filters();
         }
     });
-}
-
-fn normalize_query(query: &str) -> String {
-    query.trim().to_lowercase()
-}
-
-fn matches_filter_normalized(
-    row: &HistoryRow,
-    filter: Option<Action>,
-    normalized_query: &str,
-) -> bool {
-    if let Some(action) = filter {
-        if row.action != action {
-            return false;
-        }
-    }
-    if normalized_query.is_empty() {
-        return true;
-    }
-    row.result.to_lowercase().contains(normalized_query)
-        || row
-            .instruction
-            .as_ref()
-            .is_some_and(|s| s.to_lowercase().contains(normalized_query))
-        || row
-            .original
-            .as_ref()
-            .is_some_and(|s| s.to_lowercase().contains(normalized_query))
-        || row
-            .heard
-            .as_ref()
-            .is_some_and(|s| s.to_lowercase().contains(normalized_query))
-}
-
-#[cfg(test)]
-fn matches_filter(row: &HistoryRow, filter: Option<Action>, query: &str) -> bool {
-    matches_filter_normalized(row, filter, &normalize_query(query))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn sample_row(action: Action, result: &str, heard: Option<&str>) -> HistoryRow {
-        HistoryRow {
-            time: "2026-12-02 00:10".into(),
-            action,
-            chip: action.label(),
-            result: result.into(),
-            instruction: None,
-            original: None,
-            heard: heard.map(str::to_string),
-        }
-    }
-
-    #[test]
-    fn filter_matches_by_action_and_case_insensitive_query() {
-        let row = sample_row(Action::Dictate, "Hello World", Some("um hello world"));
-        assert!(matches_filter(&row, None, ""));
-        assert!(matches_filter(&row, Some(Action::Dictate), "world"));
-        assert!(!matches_filter(&row, Some(Action::AskAi), "world"));
-        assert!(matches_filter(&row, None, "UM HELLO"));
-        assert!(!matches_filter(&row, None, "unrelated"));
-    }
+    use crate::history_view::EntryKey;
+    use std::time::Duration;
 
     fn text_rects(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
         match shape {
@@ -399,6 +289,7 @@ mod tests {
         ctx: &egui::Context,
         size: Vec2,
         history: &History,
+        view_model: &mut HistoryViewModel,
         now: Instant,
     ) -> Vec<(String, egui::Rect)> {
         let input = egui::RawInput {
@@ -409,7 +300,7 @@ mod tests {
             let palette = Palette::from_ui(ui);
             egui::CentralPanel::default()
                 .frame(Frame::NONE.fill(palette.canvas))
-                .show(ui, |ui| draw(ui, &palette, history, now));
+                .show(ui, |ui| draw(ui, &palette, history, view_model, now));
         });
         output.textures_delta.clear();
         let mut out = Vec::new();
@@ -423,10 +314,12 @@ mod tests {
     fn empty_state_is_vertically_centered() {
         let ctx = egui::Context::default();
         crate::ui::theme::apply(&ctx);
+        let mut vm = HistoryViewModel::default();
         let rects = run_history_frame(
             &ctx,
             Vec2::new(560.0, 620.0),
             &History::default(),
+            &mut vm,
             Instant::now(),
         );
         let (_, rect) = rects
@@ -446,16 +339,8 @@ mod tests {
 
         let ctx = egui::Context::default();
         crate::ui::theme::apply(&ctx);
-        ctx.data_mut(|d| {
-            d.insert_temp(
-                state_id(),
-                HistoryUiState {
-                    query: "hello".into(),
-                    filter: None,
-                    copied: None,
-                },
-            );
-        });
+        let mut vm = HistoryViewModel::default();
+        vm.query = "hello".into();
         let history = History::from(vec![HistoryEntry {
             at: chrono::Local
                 .with_ymd_and_hms(2026, 12, 2, 9, 0, 0)
@@ -465,7 +350,13 @@ mod tests {
             original: None,
             polished: "Hello.".into(),
         }]);
-        let rects = run_history_frame(&ctx, Vec2::new(400.0, 400.0), &history, Instant::now());
+        let rects = run_history_frame(
+            &ctx,
+            Vec2::new(400.0, 400.0),
+            &history,
+            &mut vm,
+            Instant::now(),
+        );
         let (_, clear_rect) = rects
             .iter()
             .find(|(t, _)| t == "×")
@@ -502,29 +393,15 @@ mod tests {
             original: None,
             polished: "Second entry.".into(),
         };
-        ctx.data_mut(|d| {
-            d.insert_temp(
-                state_id(),
-                HistoryUiState {
-                    query: String::new(),
-                    filter: None,
-                    copied: Some((
-                        EntryKey {
-                            at: older.at,
-                            action: older.action,
-                            result: older.polished.clone(),
-                        },
-                        now,
-                    )),
-                },
-            );
-        });
+        let mut vm = HistoryViewModel::default();
+        vm.mark_copied(EntryKey::from_entry(&older), now);
         // Newest-first: `newer` is at index 0, `older` shifted to index 1.
         let history = History::from(vec![newer, older]);
         let rects = run_history_frame(
             &ctx,
             Vec2::new(560.0, 620.0),
             &history,
+            &mut vm,
             now + Duration::from_millis(200),
         );
         let (_, copied_rect) = rects

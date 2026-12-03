@@ -7,9 +7,33 @@ pub mod settings;
 pub mod theme;
 
 use crate::focus::FocusRequest;
-use eframe::egui::{self, Color32, ViewportCommand};
+use eframe::egui::{self, Color32, Frame, ViewportBuilder, ViewportCommand, ViewportId};
 use std::time::Instant;
 use voice_core::Action;
+
+/// Shows a standard secondary window viewport with close detection, focus handling,
+/// and the themed canvas panel; returns `true` when the user requested closing it.
+pub fn show_window(
+    ctx: &egui::Context,
+    id: ViewportId,
+    builder: ViewportBuilder,
+    focus: &mut FocusRequest,
+    now: Instant,
+    mut body: impl FnMut(&mut egui::Ui, &theme::Palette),
+) -> bool {
+    let mut closed = false;
+    ctx.show_viewport_immediate(id, builder, |ui, _| {
+        if ui.ctx().input(|i| i.viewport().close_requested()) {
+            closed = true;
+        }
+        follow_focus(ui.ctx(), closed, focus, now);
+        let palette = theme::Palette::from_ui(ui);
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(palette.canvas))
+            .show(ui, |ui| body(ui, &palette));
+    });
+    closed
+}
 
 /// Inside a window's viewport, once per frame: keeps asking for focus, unless the
 /// window is closing (asking then would bring it forward once more).
