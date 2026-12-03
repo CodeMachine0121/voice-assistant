@@ -1,94 +1,103 @@
 //! `Recorder` implementation: lifecycle of one capture, independent of the audio backend.
-use crate::capture::Capture;
+use crate::capture::CaptureBuffer;
 use crate::hardware::HardwareSource;
 use crossbeam_channel::{bounded, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use voice_core::{Problem, Recorder, Recording};
 
-/// Opens a live stream feeding a [`Capture`]. The returned handle keeps the stream alive and
-/// stops it when dropped. It never has to be `Send`: it is created, held and dropped on the
-/// dedicated capture thread (cpal streams cannot cross threads on macOS).
-pub trait StreamSource: Send + Sync + 'static {
+/// Opens a live stream feeding a [`CaptureBuffer`]. The returned handle keeps the stream
+/// alive and stops it when dropped. It never has to be `Send`: it is created, held and
+/// dropped on the dedicated capture thread (cpal streams cannot cross threads on macOS).
+pub(crate) trait StreamSource: Send + Sync + 'static {
     type Handle;
     /// `device` is the preferred microphone; `None` or an unknown name means the system default.
-    fn open(
-        &self,
-        device: Option<&str>,
-        capture: Arc<Mutex<Capture>>,
-    ) -> Result<Self::Handle, Problem>;
+    fn open(&self, device: Option<&str>) -> Result<(Self::Handle, CaptureBuffer), Problem>;
 }
 
 struct Session {
     stop: Sender<()>,
     thread: JoinHandle<()>,
-    capture: Arc<Mutex<Capture>>,
+    capture: CaptureBuffer,
 }
 
 impl Session {
     /// Ends the stream and waits for the capture thread to release the microphone.
-    fn finish(self) -> Arc<Mutex<Capture>> {
+    fn finish(self) -> CaptureBuffer {
         let _ = self.stop.send(());
         let _ = self.thread.join();
         self.capture
     }
 }
 
-fn locked(capture: &Mutex<Capture>) -> MutexGuard<'_, Capture> {
-    capture
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// Shareable control for choosing the microphone a [`CpalRecorder`] uses on its next start.
+/// Changing the device never blocks on a microphone that is currently opening or recording.
+#[derive(Debug, Clone)]
+pub struct DeviceHandle {
+    device: Arc<Mutex<Option<String>>>,
 }
 
-/// Records from a microphone through `cpal`.
-pub struct CpalRecorder<S: StreamSource = HardwareSource> {
+impl DeviceHandle {
+    fn new(device_name: Option<String>) -> Self {
+        Self {
+            device: Arc::new(Mutex::new(device_name)),
+        }
+    }
+
+    /// Uses `device_name` from the next recording on; `None` selects the system default.
+    pub fn choose(&self, device_name: Option<String>) {
+        *self
+            .device
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = device_name;
+    }
+
+    fn current(&self) -> Option<String> {
+        self.device
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+/// Hardware-independent recording lifecycle, parameterized by its stream backend.
+pub(crate) struct AudioRecorder<S: StreamSource> {
     source: Arc<S>,
-    device: Option<String>,
+    device: DeviceHandle,
     session: Option<Session>,
 }
 
-impl CpalRecorder<HardwareSource> {
-    /// `device_name` of `None` records from the system default microphone.
-    pub fn new(device_name: Option<String>) -> Self {
-        Self::with_source(HardwareSource, device_name)
-    }
-
-    /// Names of the microphones that can be chosen, for the settings screen.
-    pub fn list_input_devices() -> Vec<String> {
-        crate::hardware::input_device_names()
-    }
-}
-
-impl<S: StreamSource> CpalRecorder<S> {
-    pub fn with_source(source: S, device_name: Option<String>) -> Self {
+impl<S: StreamSource> AudioRecorder<S> {
+    pub(crate) fn with_source(source: S, device_name: Option<String>) -> Self {
         Self {
             source: Arc::new(source),
-            device: device_name,
+            device: DeviceHandle::new(device_name),
             session: None,
         }
     }
 
-    /// Chooses the microphone for the next recording.
-    pub fn set_device(&mut self, device_name: Option<String>) {
-        self.device = device_name;
+    pub(crate) fn device_handle(&self) -> DeviceHandle {
+        self.device.clone()
+    }
+
+    pub(crate) fn set_device(&mut self, device_name: Option<String>) {
+        self.device.choose(device_name);
     }
 }
 
-impl<S: StreamSource> Recorder for CpalRecorder<S> {
+impl<S: StreamSource> Recorder for AudioRecorder<S> {
     fn start(&mut self) -> Result<(), Problem> {
         if self.session.is_some() {
             return Ok(());
         }
-        let capture = Arc::new(Mutex::new(Capture::default()));
-        let (ready_tx, ready_rx) = bounded::<Result<(), Problem>>(1);
+        let (ready_tx, ready_rx) = bounded::<Result<CaptureBuffer, Problem>>(1);
         let (stop_tx, stop_rx) = bounded::<()>(1);
         let thread = {
             let source = Arc::clone(&self.source);
-            let device = self.device.clone();
-            let capture = Arc::clone(&capture);
-            std::thread::spawn(move || match source.open(device.as_deref(), capture) {
-                Ok(handle) => {
-                    let _ = ready_tx.send(Ok(()));
+            let device = self.device.current();
+            std::thread::spawn(move || match source.open(device.as_deref()) {
+                Ok((handle, capture)) => {
+                    let _ = ready_tx.send(Ok(capture));
                     let _ = stop_rx.recv();
                     drop(handle);
                 }
@@ -97,22 +106,21 @@ impl<S: StreamSource> Recorder for CpalRecorder<S> {
                 }
             })
         };
-        let session = Session {
-            stop: stop_tx,
-            thread,
-            capture,
-        };
         match ready_rx.recv() {
-            Ok(Ok(())) => {
-                self.session = Some(session);
+            Ok(Ok(capture)) => {
+                self.session = Some(Session {
+                    stop: stop_tx,
+                    thread,
+                    capture,
+                });
                 Ok(())
             }
             Ok(Err(problem)) => {
-                session.finish();
+                let _ = thread.join();
                 Err(problem)
             }
             Err(_) => {
-                session.finish();
+                let _ = thread.join();
                 Err(Problem::Other("audio thread stopped unexpectedly".into()))
             }
         }
@@ -120,11 +128,7 @@ impl<S: StreamSource> Recorder for CpalRecorder<S> {
 
     fn stop(&mut self) -> Recording {
         match self.session.take() {
-            Some(session) => {
-                let capture = session.finish();
-                let recording = locked(&capture).take_recording();
-                recording
-            }
+            Some(session) => session.finish().take_recording(),
             None => Recording::default(),
         }
     }
@@ -136,9 +140,54 @@ impl<S: StreamSource> Recorder for CpalRecorder<S> {
     }
 
     fn level(&self) -> f32 {
-        self.session
-            .as_ref()
-            .map_or(0.0, |s| locked(&s.capture).level())
+        self.session.as_ref().map_or(0.0, |s| s.capture.level())
+    }
+}
+
+/// Records from a microphone through `cpal`.
+pub struct CpalRecorder {
+    inner: AudioRecorder<HardwareSource>,
+}
+
+impl CpalRecorder {
+    /// `device_name` of `None` records from the system default microphone.
+    pub fn new(device_name: Option<String>) -> Self {
+        Self {
+            inner: AudioRecorder::with_source(HardwareSource, device_name),
+        }
+    }
+
+    /// Names of the microphones that can be chosen, for the settings screen.
+    pub fn list_input_devices() -> Vec<String> {
+        crate::hardware::input_device_names()
+    }
+
+    /// Returns a cloneable handle that switches this recorder's microphone from any thread.
+    pub fn device_handle(&self) -> DeviceHandle {
+        self.inner.device_handle()
+    }
+
+    /// Chooses the microphone for the next recording.
+    pub fn set_device(&mut self, device_name: Option<String>) {
+        self.inner.set_device(device_name);
+    }
+}
+
+impl Recorder for CpalRecorder {
+    fn start(&mut self) -> Result<(), Problem> {
+        self.inner.start()
+    }
+
+    fn stop(&mut self) -> Recording {
+        self.inner.stop()
+    }
+
+    fn cancel(&mut self) {
+        self.inner.cancel();
+    }
+
+    fn level(&self) -> f32 {
+        self.inner.level()
     }
 }
 
@@ -186,11 +235,7 @@ mod tests {
 
     impl StreamSource for Arc<FakeSource> {
         type Handle = FakeHandle;
-        fn open(
-            &self,
-            device: Option<&str>,
-            capture: Arc<Mutex<Capture>>,
-        ) -> Result<FakeHandle, Problem> {
+        fn open(&self, device: Option<&str>) -> Result<(FakeHandle, CaptureBuffer), Problem> {
             if self.panic {
                 panic!("backend crashed");
             }
@@ -201,16 +246,18 @@ mod tests {
             if let Some(problem) = &self.fail_with {
                 return Err(problem.clone());
             }
-            let mut c = capture.lock().unwrap();
-            c.set_rate(16_000);
-            c.push_interleaved(&self.samples, 1);
+            let capture = CaptureBuffer::new(16_000);
+            capture.push_interleaved(&self.samples, 1);
             self.live_handles.fetch_add(1, Ordering::SeqCst);
-            Ok(FakeHandle(self.live_handles.clone(), self.released.clone()))
+            Ok((
+                FakeHandle(self.live_handles.clone(), self.released.clone()),
+                capture,
+            ))
         }
     }
 
-    fn recorder(source: &Arc<FakeSource>, device: Option<&str>) -> CpalRecorder<Arc<FakeSource>> {
-        CpalRecorder::with_source(source.clone(), device.map(String::from))
+    fn recorder(source: &Arc<FakeSource>, device: Option<&str>) -> AudioRecorder<Arc<FakeSource>> {
+        AudioRecorder::with_source(source.clone(), device.map(String::from))
     }
 
     #[test]
@@ -324,9 +371,29 @@ mod tests {
     }
 
     #[test]
+    fn device_handle_switches_microphone_for_the_next_recording() {
+        let source = Arc::new(FakeSource::speaking(vec![]));
+        let mut rec = recorder(&source, Some("Built-in Mic"));
+        let handle = rec.device_handle();
+
+        rec.start().unwrap();
+        // Changing device mid-recording does not block and takes effect on the next start.
+        handle.choose(Some("USB Headset".into()));
+        rec.stop();
+
+        rec.start().unwrap();
+        rec.stop();
+
+        assert_eq!(
+            *source.opened_with.lock().unwrap(),
+            vec![Some("Built-in Mic".into()), Some("USB Headset".into())]
+        );
+    }
+
+    #[test]
     fn recorder_can_move_to_another_thread() {
         fn assert_send<T: Send>() {}
-        assert_send::<CpalRecorder<Arc<FakeSource>>>();
+        assert_send::<AudioRecorder<Arc<FakeSource>>>();
         assert_send::<CpalRecorder>();
     }
 

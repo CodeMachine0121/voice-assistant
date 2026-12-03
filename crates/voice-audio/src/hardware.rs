@@ -1,12 +1,11 @@
 //! The only code that talks to real audio devices. Thin on purpose: device choice,
 //! stream construction and error translation; all sound maths lives elsewhere.
-use crate::capture::Capture;
+use crate::capture::CaptureBuffer;
 use crate::recorder::StreamSource;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
     Device, ErrorKind, FromSample, Sample as _, SampleFormat, SizedSample, Stream, StreamConfig,
 };
-use std::sync::{Arc, Mutex};
 use voice_core::Problem;
 
 /// Opens the real microphone.
@@ -20,26 +19,19 @@ pub struct LiveStream {
 impl StreamSource for HardwareSource {
     type Handle = LiveStream;
 
-    fn open(
-        &self,
-        device: Option<&str>,
-        capture: Arc<Mutex<Capture>>,
-    ) -> Result<LiveStream, Problem> {
+    fn open(&self, device: Option<&str>) -> Result<(LiveStream, CaptureBuffer), Problem> {
         let device = choose_device(device)?;
         let supported = device.default_input_config().map_err(problem_from)?;
         let config = supported.config();
-        capture
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .set_rate(config.sample_rate);
+        let capture = CaptureBuffer::new(config.sample_rate);
         let stream = match supported.sample_format() {
-            SampleFormat::F32 => build::<f32>(&device, config, capture),
-            SampleFormat::F64 => build::<f64>(&device, config, capture),
-            SampleFormat::I16 => build::<i16>(&device, config, capture),
-            SampleFormat::I32 => build::<i32>(&device, config, capture),
-            SampleFormat::I8 => build::<i8>(&device, config, capture),
-            SampleFormat::U16 => build::<u16>(&device, config, capture),
-            SampleFormat::U8 => build::<u8>(&device, config, capture),
+            SampleFormat::F32 => build::<f32>(&device, config, capture.clone()),
+            SampleFormat::F64 => build::<f64>(&device, config, capture.clone()),
+            SampleFormat::I16 => build::<i16>(&device, config, capture.clone()),
+            SampleFormat::I32 => build::<i32>(&device, config, capture.clone()),
+            SampleFormat::I8 => build::<i8>(&device, config, capture.clone()),
+            SampleFormat::U16 => build::<u16>(&device, config, capture.clone()),
+            SampleFormat::U8 => build::<u8>(&device, config, capture.clone()),
             other => {
                 return Err(Problem::Other(format!(
                     "unsupported microphone format: {other}"
@@ -47,7 +39,7 @@ impl StreamSource for HardwareSource {
             }
         }?;
         stream.play().map_err(problem_from)?;
-        Ok(LiveStream { _stream: stream })
+        Ok((LiveStream { _stream: stream }, capture))
     }
 }
 
@@ -82,7 +74,7 @@ fn choose_device(wanted: Option<&str>) -> Result<Device, Problem> {
 fn build<T>(
     device: &Device,
     config: StreamConfig,
-    capture: Arc<Mutex<Capture>>,
+    capture: CaptureBuffer,
 ) -> Result<Stream, Problem>
 where
     T: SizedSample,
@@ -94,10 +86,7 @@ where
             config,
             move |data: &[T], _| {
                 let mono_ready: Vec<f32> = data.iter().map(|s| f32::from_sample(*s)).collect();
-                capture
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push_interleaved(&mono_ready, channels);
+                capture.push_interleaved(&mono_ready, channels);
             },
             |err| log::error!("microphone stream error: {err}"),
             None,
