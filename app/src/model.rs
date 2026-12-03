@@ -651,7 +651,7 @@ mod tests {
     }
 
     #[test]
-    fn problem_and_cancelled_statuses_show_indicator_duration_without_opening_popup() {
+    fn problem_statuses_show_indicator_duration_without_opening_popup() {
         let cases = [
             (
                 Status::Problem(Problem::SelectionTooLong),
@@ -663,7 +663,6 @@ mod tests {
                 "Microphone access needed – System Settings › Privacy & Security › Microphone",
                 Duration::from_secs(5),
             ),
-            (Status::Cancelled, "Cancelled", Duration::from_secs(2)),
         ];
 
         for (status, expected_text, duration) in cases {
@@ -681,6 +680,33 @@ mod tests {
                 .is_some());
             assert_eq!(model.indicator.view(now + duration), None);
         }
+    }
+
+    #[test]
+    fn cancelled_hides_indicator_immediately_without_opening_popup_or_recording_history() {
+        let (services, probe) = test_services();
+        let now = Instant::now();
+        let mut model = AppModel::new(now);
+        store_history(&services, &["Earlier."]);
+        publish(
+            &probe,
+            &[Status::Listening {
+                action: Action::AskAi,
+                level: 0.4,
+            }],
+        );
+        model.drain_statuses(&services, now);
+        assert!(model.indicator.view(now).is_some());
+
+        let cancelled_at = now + Duration::from_secs(1);
+        publish(&probe, &[Status::Cancelled]);
+        model.drain_statuses(&services, cancelled_at);
+
+        assert_eq!(model.indicator.view(cancelled_at), None);
+        assert_eq!(model.indicator.time_to_expiry(cancelled_at), None);
+        assert!(!model.result_popup.is_open());
+        assert!(model.history.entries().is_empty());
+        assert!(probe.focus_moves().is_empty());
     }
 
     #[test]
