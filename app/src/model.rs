@@ -2,15 +2,38 @@
 use crate::focus::FocusRequest;
 use crate::indicator::IndicatorState;
 use crate::permissions_view::PermissionSnapshot;
-use crate::result_popup::ResultPopupState;
+use crate::result_popup::{PopupAction, ResultPopupState};
 use crate::settings_form::SettingsForm;
 use crate::tasks::{spawn_list_models, ModelsState, TaskEvent, TaskState};
-use crate::tray::TrayCommand;
+use crate::tray::{tray_appearance, TrayAppearance, TrayCommand};
 use crate::wiring::{SaveError, Services, SettingsChange};
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use voice_core::{History, Settings, Status};
 use voice_stt::KeyStatus;
+
+/// Small wake-up margin added to timed expiry waits so the frame lands after expiry.
+const TIMER_SLACK: Duration = Duration::from_millis(20);
+
+/// What the UI shell needs to do after one `AppModel::tick`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FramePlan {
+    pub quit: bool,
+    /// Request a painted frame even when the invisible root viewport counts as hidden.
+    pub paint_while_hidden: bool,
+    /// When the next timed update (indicator expiry or pop-up animation/feedback) falls due.
+    pub next_repaint: Option<Duration>,
+    /// Menu-bar icon appearance for the current effective status.
+    pub tray: TrayAppearance,
+}
+
+/// Side effects for the UI shell to perform after a result pop-up action.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PopupOutcome {
+    pub copy_text: Option<String>,
+    pub close_viewport: bool,
+    pub repaint_after: Option<Duration>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Notice {
@@ -152,12 +175,6 @@ pub struct AppModel {
     /// The History window should come to the front.
     pub history_focus: FocusRequest,
     pub quit_requested: bool,
-    /// The status as last noticed, to tell when time alone has changed it.
-    noticed_status: Status,
-    /// Whether the result pop-up had an active animation or feedback timer last frame.
-    popup_timer_active: bool,
-    /// Whether a user action changed the result pop-up state since the last painted frame.
-    popup_dirty: bool,
 }
 
 impl AppModel {
@@ -171,9 +188,44 @@ impl AppModel {
             settings_focus: FocusRequest::default(),
             history_focus: FocusRequest::default(),
             quit_requested: false,
-            noticed_status: Status::Idle,
-            popup_timer_active: false,
-            popup_dirty: false,
+        }
+    }
+
+    /// Processes all pending engine statuses and tray commands at `now`, returning
+    /// the complete frame plan (quit, hidden-paint wake-up, next timer, and tray appearance).
+    pub fn tick(
+        &mut self,
+        services: &Services,
+        commands: &Receiver<TrayCommand>,
+        now: Instant,
+    ) -> FramePlan {
+        let mut changed = self.drain_statuses(services, now);
+        for command in commands.try_iter() {
+            changed = true;
+            self.handle_command(command, services, now);
+        }
+        let tray = tray_appearance(&self.indicator.effective_status(now));
+        if self.quit_requested {
+            return FramePlan {
+                quit: true,
+                paint_while_hidden: false,
+                next_repaint: None,
+                tray,
+            };
+        }
+        let expired = self.indicator.take_expiry(now);
+        let popup_paint = self.result_popup.poll_paint(now);
+        let indicator_wait = self.indicator.time_to_expiry(now).map(|w| w + TIMER_SLACK);
+        let popup_wait = self.result_popup.next_repaint(now);
+        let next_repaint = match (indicator_wait, popup_wait) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        FramePlan {
+            quit: false,
+            paint_while_hidden: changed || expired || popup_paint,
+            next_repaint,
+            tray,
         }
     }
 
@@ -195,8 +247,6 @@ impl AppModel {
                     self.history = services.history_store.load();
                     self.indicator.set_status(Status::Idle, now);
                     self.result_popup.open(task, now);
-                    self.popup_timer_active = true;
-                    self.popup_dirty = true;
                 }
                 Status::Problem(_) => {
                     self.close_result_popup(services);
@@ -215,40 +265,39 @@ impl AppModel {
         any
     }
 
-    /// `true` once when the shown status has changed by time passing alone (a
-    /// message expiring), not by a new status from the engine.
-    pub fn status_expired(&mut self, now: Instant) -> bool {
-        let status = self.indicator.effective_status(now);
-        let expired = status != self.noticed_status && status == Status::Idle;
-        self.noticed_status = status;
-        expired
-    }
-
-    /// `true` while the result pop-up has a pending state change, is sliding in, or
-    /// is showing a timed feedback badge, and once more on the frame that timer
-    /// finishes so hidden viewports paint the settled state.
-    pub fn popup_needs_paint(&mut self, now: Instant) -> bool {
-        let active = self.result_popup.next_repaint(now).is_some();
-        let dirty = std::mem::take(&mut self.popup_dirty);
-        let paint = dirty || active || self.popup_timer_active;
-        self.popup_timer_active = active;
-        paint
-    }
-
-    /// Toggles the result pop-up's reference selection preview and marks the pop-up
-    /// for a repaint (needed when the invisible root viewport counts as hidden).
-    pub fn toggle_popup_selection(&mut self) {
-        self.result_popup.toggle_selection();
-        self.popup_dirty = true;
-    }
-
-    /// Marks the result pop-up as copied at `now`, arms its feedback-expiry repaint
-    /// tracking, and returns the result text to place on the clipboard.
-    pub fn mark_popup_copied(&mut self, now: Instant) -> Option<String> {
-        let text = self.result_popup.mark_copied(now)?;
-        self.popup_timer_active = true;
-        self.popup_dirty = true;
-        Some(text)
+    /// Applies one user action from the result pop-up and reports any UI side effects.
+    pub fn handle_popup_action(
+        &mut self,
+        services: &Services,
+        action: PopupAction,
+        now: Instant,
+    ) -> PopupOutcome {
+        match action {
+            PopupAction::Copy => {
+                let copy_text = self.result_popup.mark_copied(now);
+                let repaint_after = copy_text
+                    .as_ref()
+                    .and_then(|_| self.result_popup.next_repaint(now))
+                    .map(|wait| wait + TIMER_SLACK);
+                PopupOutcome {
+                    copy_text,
+                    close_viewport: false,
+                    repaint_after,
+                }
+            }
+            PopupAction::ToggleSelection => {
+                self.result_popup.toggle_selection();
+                PopupOutcome::default()
+            }
+            PopupAction::Close => {
+                self.close_result_popup(services);
+                PopupOutcome {
+                    copy_text: None,
+                    close_viewport: true,
+                    repaint_after: None,
+                }
+            }
+        }
     }
 
     /// Opening a window also brings it to the front with keyboard focus, whether it
@@ -286,8 +335,6 @@ impl AppModel {
 
     pub fn close_result_popup(&mut self, services: &Services) {
         if self.result_popup.close() {
-            self.popup_timer_active = false;
-            self.popup_dirty = true;
             self.hand_back_after_last_window(services);
         }
     }
@@ -830,25 +877,63 @@ mod tests {
     }
 
     #[test]
-    fn popup_needs_paint_fires_during_slide_and_once_when_settled() {
+    fn tick_plans_hidden_paints_timers_and_tray_updates() {
         let (services, probe) = test_services();
         let now = Instant::now();
         let mut model = AppModel::new(now);
-        assert!(!model.popup_needs_paint(now));
+        let (_tx, commands) = unbounded();
+
+        let idle = model.tick(&services, &commands, now);
+        assert!(!idle.quit);
+        assert!(!idle.paint_while_hidden);
+        assert_eq!(idle.next_repaint, None);
+        assert_eq!(idle.tray, tray_appearance(&Status::Idle));
 
         publish(
             &probe,
             &[Status::TaskCompleted(task_result("ask", None, "Answer"))],
         );
-        model.drain_statuses(&services, now);
+        let opened = model.tick(&services, &commands, now);
+        assert!(opened.paint_while_hidden);
+        assert!(opened.next_repaint.is_some());
 
-        assert!(model.popup_needs_paint(now));
         let settled = now + crate::result_popup::SLIDE_DURATION;
-        assert!(
-            model.popup_needs_paint(settled),
-            "paints final settled frame"
+        let final_frame = model.tick(&services, &commands, settled);
+        assert!(final_frame.paint_while_hidden);
+        assert_eq!(final_frame.next_repaint, None);
+        assert!(!model.tick(&services, &commands, settled).paint_while_hidden);
+    }
+
+    #[test]
+    fn handle_popup_action_returns_copy_close_and_repaint_outcomes() {
+        let (services, probe) = test_services();
+        let now = Instant::now();
+        let mut model = AppModel::new(now);
+        let (_tx, commands) = unbounded();
+        publish(
+            &probe,
+            &[Status::TaskCompleted(task_result(
+                "ask",
+                Some("ref"),
+                "Answer",
+            ))],
         );
-        assert!(!model.popup_needs_paint(settled), "idle afterwards");
+        let settled = now + crate::result_popup::SLIDE_DURATION;
+        model.tick(&services, &commands, settled);
+
+        let toggle = model.handle_popup_action(&services, PopupAction::ToggleSelection, settled);
+        assert_eq!(toggle, PopupOutcome::default());
+        assert!(model.tick(&services, &commands, settled).paint_while_hidden);
+
+        let copy = model.handle_popup_action(&services, PopupAction::Copy, settled);
+        assert_eq!(copy.copy_text.as_deref(), Some("Answer"));
+        assert!(!copy.close_viewport);
+        assert!(copy.repaint_after.is_some());
+
+        let close = model.handle_popup_action(&services, PopupAction::Close, settled);
+        assert!(close.close_viewport);
+        assert!(!model.result_popup.is_open());
+        assert_eq!(probe.focus_moves(), [FocusMove::HandBack]);
     }
 
     #[test]
@@ -898,13 +983,18 @@ mod tests {
         let (services, probe) = test_services();
         let now = Instant::now();
         let mut model = AppModel::new(now);
+        let (_tx, commands) = unbounded();
         publish(&probe, &[Status::Done]);
-        model.drain_statuses(&services, now);
-        assert!(!model.status_expired(now), "a new status is not an expiry");
+        let initial = model.tick(&services, &commands, now);
+        assert!(initial.paint_while_hidden);
+        assert!(!model.tick(&services, &commands, now).paint_while_hidden);
 
         let later = now + model.indicator.time_to_expiry(now).unwrap();
-        assert!(model.status_expired(later));
-        assert!(!model.status_expired(later), "noticed only once");
+        assert!(model.tick(&services, &commands, later).paint_while_hidden);
+        assert!(
+            !model.tick(&services, &commands, later).paint_while_hidden,
+            "noticed only once"
+        );
     }
 
     #[test]
@@ -912,10 +1002,15 @@ mod tests {
         let (services, probe) = test_services();
         let now = Instant::now();
         let mut model = AppModel::new(now);
-        assert!(!model.status_expired(now));
+        let (_tx, commands) = unbounded();
+        assert!(!model.tick(&services, &commands, now).paint_while_hidden);
         publish(&probe, &[Status::Working(Action::Dictate)]);
-        model.drain_statuses(&services, now);
-        assert!(!model.status_expired(now + std::time::Duration::from_secs(600)));
+        assert!(model.tick(&services, &commands, now).paint_while_hidden);
+        assert!(
+            !model
+                .tick(&services, &commands, now + Duration::from_secs(600))
+                .paint_while_hidden
+        );
     }
 
     #[test]

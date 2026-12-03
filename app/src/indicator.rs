@@ -111,6 +111,8 @@ pub struct IndicatorState {
     since: Instant,
     /// When the current listening began; `None` unless listening.
     listening_since: Option<Instant>,
+    /// The effective status last observed by `take_expiry`, to detect time-based expiry once.
+    noticed_status: Status,
 }
 
 impl IndicatorState {
@@ -119,6 +121,7 @@ impl IndicatorState {
             status: Status::Idle,
             since: now,
             listening_since: None,
+            noticed_status: Status::Idle,
         }
     }
 
@@ -163,6 +166,14 @@ impl IndicatorState {
         let limit = display_duration(&self.status)?;
         let elapsed = now.saturating_duration_since(self.since);
         (elapsed < limit).then(|| limit - elapsed)
+    }
+
+    /// `true` once when a timed message has expired back to Idle by time passing alone.
+    pub fn take_expiry(&mut self, now: Instant) -> bool {
+        let status = self.effective_status(now);
+        let expired = status != self.noticed_status && status == Status::Idle;
+        self.noticed_status = status;
+        expired
     }
 }
 
@@ -437,5 +448,22 @@ mod tests {
         state.set_status(listening(Action::Dictate, 0.2), t0);
         state.set_status(Status::Working(Action::Dictate), t0 + secs(3));
         assert_eq!(state.view(t0 + secs(4)).unwrap().elapsed, None);
+    }
+
+    #[test]
+    fn take_expiry_fires_once_when_a_timed_message_runs_out() {
+        let t0 = Instant::now();
+        let mut state = IndicatorState::new(t0);
+        assert!(!state.take_expiry(t0));
+
+        state.set_status(Status::Done, t0);
+        assert!(!state.take_expiry(t0));
+
+        let expired_at = t0 + state.time_to_expiry(t0).unwrap();
+        assert!(state.take_expiry(expired_at));
+        assert!(!state.take_expiry(expired_at));
+
+        state.set_status(Status::Working(Action::Dictate), expired_at);
+        assert!(!state.take_expiry(expired_at + secs(600)));
     }
 }
