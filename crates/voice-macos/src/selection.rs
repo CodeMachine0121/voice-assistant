@@ -8,7 +8,7 @@
 //! and it then counts as nothing selected.
 //! The order of operations lives in [`SelectionCopy`], tested with fakes; the
 //! system implementations are thin wrappers.
-use crate::paste::{
+use crate::clipboard::{
     AccessCheck, Clipboard, ClipboardSnapshot, Keyboard, SystemClipboard, SystemKeyboard,
 };
 use crate::permissions::MacPermissions;
@@ -76,7 +76,11 @@ impl<F: FocusedSelection, C: Clipboard, K: Keyboard, A: AccessCheck> SelectionCo
             // Nothing was copied, so nothing selected; the clipboard was not touched.
             return Ok(None);
         };
-        self.put_back(previous, copied.change_count);
+        previous.restore_if_unchanged(
+            &self.clipboard,
+            copied.change_count,
+            "copying the selection",
+        );
         if copied_from_empty_selection(&copied.content) {
             return Ok(None);
         }
@@ -107,18 +111,6 @@ impl<F: FocusedSelection, C: Clipboard, K: Keyboard, A: AccessCheck> SelectionCo
                 return latest;
             }
             std::thread::sleep(COPY_POLL);
-        }
-    }
-
-    /// Restores the earlier clipboard content, unless something was copied after our ⌘C.
-    fn put_back(&self, previous: ClipboardSnapshot, copied_change_count: isize) {
-        if self.clipboard.change_count() != copied_change_count {
-            // Putting the old content back would erase what was copied meanwhile.
-            log::info!("clipboard changed after copying the selection; leaving it as it is");
-            return;
-        }
-        if let Err(e) = self.clipboard.restore(previous) {
-            log::warn!("could not restore the clipboard after copying the selection: {e}");
         }
     }
 }
@@ -218,21 +210,11 @@ impl SelectionReader for ClipboardSelectionReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::paste::ClipboardItem;
-    use std::cell::{Cell, RefCell};
-
-    const TEXT: &str = "public.utf8-plain-text";
-    const PNG: &str = "public.png";
-
-    fn text(value: &str) -> ClipboardSnapshot {
-        ClipboardSnapshot {
-            items: vec![vec![(TEXT.to_string(), value.as_bytes().to_vec())]],
-        }
-    }
+    use crate::clipboard::testing::{item, snapshot, text, Access, FakeClipboard, PNG, TEXT};
+    use std::cell::Cell;
 
     fn image() -> ClipboardSnapshot {
-        let item: ClipboardItem = vec![(PNG.to_string(), vec![0x89, b'P', b'N', b'G'])];
-        ClipboardSnapshot { items: vec![item] }
+        snapshot(vec![item(&[(PNG, &[0x89, b'P', b'N', b'G'])])])
     }
 
     struct Focused(Option<&'static str>);
@@ -240,75 +222,6 @@ mod tests {
     impl FocusedSelection for Focused {
         fn selected_text(&self) -> Option<String> {
             self.0.map(str::to_string)
-        }
-    }
-
-    #[derive(Default)]
-    struct FakeClipboard {
-        content: RefCell<ClipboardSnapshot>,
-        changes: Cell<isize>,
-        restore_broken: bool,
-        /// How often the change count was read; stands in for time passing.
-        reads: Cell<usize>,
-        /// Writes that land when the change count is read for the n-th time.
-        scheduled: RefCell<Vec<(usize, ClipboardSnapshot)>>,
-    }
-
-    impl FakeClipboard {
-        fn holding(content: ClipboardSnapshot) -> Self {
-            Self {
-                content: RefCell::new(content),
-                ..Self::default()
-            }
-        }
-
-        fn current(&self) -> ClipboardSnapshot {
-            self.content.borrow().clone()
-        }
-
-        fn write(&self, content: ClipboardSnapshot) {
-            *self.content.borrow_mut() = content;
-            self.changes.set(self.changes.get() + 1);
-        }
-
-        /// `content` is written just before the change count is read for the `read`-th time.
-        fn schedule(&self, read: usize, content: ClipboardSnapshot) {
-            self.scheduled.borrow_mut().push((read, content));
-        }
-    }
-
-    impl Clipboard for &FakeClipboard {
-        fn snapshot(&self) -> ClipboardSnapshot {
-            self.current()
-        }
-
-        fn set_text(&self, value: &str) -> Result<isize, String> {
-            self.write(text(value));
-            Ok(self.changes.get())
-        }
-
-        fn change_count(&self) -> isize {
-            self.reads.set(self.reads.get() + 1);
-            let due: Vec<_> = {
-                let mut scheduled = self.scheduled.borrow_mut();
-                let (due, later) = scheduled
-                    .drain(..)
-                    .partition(|(read, _)| *read <= self.reads.get());
-                *scheduled = later;
-                due
-            };
-            for (_, content) in due {
-                self.write(content);
-            }
-            self.changes.get()
-        }
-
-        fn restore(&self, content: ClipboardSnapshot) -> Result<(), String> {
-            if self.restore_broken {
-                return Err("pasteboard refused".into());
-            }
-            self.write(content);
-            Ok(())
         }
     }
 
@@ -345,14 +258,6 @@ mod tests {
                 self.clipboard.write(selection.clone());
             }
             Ok(())
-        }
-    }
-
-    struct Access(bool);
-
-    impl AccessCheck for Access {
-        fn accessibility_granted(&self) -> bool {
-            self.0
         }
     }
 
@@ -534,10 +439,7 @@ mod tests {
 
     #[test]
     fn failing_to_restore_the_clipboard_still_returns_the_selection() {
-        let clipboard = FakeClipboard {
-            restore_broken: true,
-            ..FakeClipboard::holding(text("abc"))
-        };
+        let clipboard = FakeClipboard::holding(text("abc")).with_restore_broken();
         let app = FrontApp::selecting(&clipboard, Some(text("Hello world")));
 
         let read = reader(None, &clipboard, &app, true).selected_text();

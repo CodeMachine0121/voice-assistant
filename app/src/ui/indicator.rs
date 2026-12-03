@@ -40,7 +40,6 @@ fn accent(kind: IndicatorKind) -> Color32 {
         IndicatorKind::Listening => Color32::from_rgb(235, 64, 52),
         IndicatorKind::Working => Color32::from_rgb(245, 166, 35),
         IndicatorKind::Done => Color32::from_rgb(52, 199, 89),
-        IndicatorKind::Cancelled => Color32::from_rgb(160, 160, 166),
         IndicatorKind::Problem => Color32::from_rgb(255, 99, 88),
     }
 }
@@ -221,24 +220,6 @@ fn draw_message(ui: &mut egui::Ui, painter: &egui::Painter, pill: Rect, view: &I
             let p3 = Pos2::new(badge_center.x + 5.0, badge_center.y - 3.2);
             painter.line_segment([p1, p2], Stroke::new(2.0, colour));
             painter.line_segment([p2, p3], Stroke::new(2.0, colour));
-        }
-        IndicatorKind::Cancelled => {
-            // Crisp vector cross.
-            let d = 3.8;
-            painter.line_segment(
-                [
-                    Pos2::new(badge_center.x - d, badge_center.y - d),
-                    Pos2::new(badge_center.x + d, badge_center.y + d),
-                ],
-                Stroke::new(1.8, colour),
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(badge_center.x + d, badge_center.y - d),
-                    Pos2::new(badge_center.x - d, badge_center.y + d),
-                ],
-                Stroke::new(1.8, colour),
-            );
         }
         IndicatorKind::Problem => {
             // Crisp vector exclamation mark.

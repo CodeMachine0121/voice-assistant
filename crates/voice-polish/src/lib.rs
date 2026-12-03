@@ -5,4 +5,3 @@ mod client;
 mod prompt;
 
 pub use client::{list_models, LmStudioPolisher};
-pub use prompt::{messages, ChatMessage};

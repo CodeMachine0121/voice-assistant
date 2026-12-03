@@ -1,6 +1,5 @@
 //! HTTP client for LM Studio (OpenAI-compatible API).
-use crate::clean::clean_answer;
-use crate::prompt::{echoed_tags, messages, ChatMessage};
+use crate::prompt::{ChatMessage, TaskPrompt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -14,21 +13,25 @@ pub struct LmStudioPolisher {
     base_url: String,
     model: String,
     timeout: Duration,
+    agent: ureq::Agent,
 }
 
 impl LmStudioPolisher {
     /// `base_url` like `http://localhost:1234/v1`; an empty `model` uses whatever is loaded.
     pub fn new(base_url: String, model: String) -> Self {
+        let timeout = rules::ASSISTANT_TIMEOUT;
         Self {
             base_url: normalize(&base_url),
             model,
-            timeout: rules::ASSISTANT_TIMEOUT,
+            timeout,
+            agent: agent(timeout),
         }
     }
 
     /// Overrides the overall request timeout (default `rules::ASSISTANT_TIMEOUT`).
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self.agent = agent(timeout);
         self
     }
 
@@ -51,9 +54,11 @@ impl Polisher for LmStudioPolisher {
         task: &WritingTask<'_>,
         dictionary: &PersonalDictionary,
     ) -> Result<String, PolishError> {
-        let body = self.request_body(&messages(task, dictionary));
+        let prompt = TaskPrompt::new(task, dictionary);
+        let body = self.request_body(prompt.messages());
         let url = format!("{}/chat/completions", self.base_url);
-        let reply: Reply = agent(self.timeout)
+        let reply: Reply = self
+            .agent
             .post(&url)
             .send_json(&body)
             .map_err(unreachable)?
@@ -65,7 +70,7 @@ impl Polisher for LmStudioPolisher {
             .into_iter()
             .next()
             .and_then(|c| c.message.content)
-            .map(|c| clean_answer(&c, echoed_tags(task)))
+            .map(|c| prompt.clean_reply(&c))
             .unwrap_or_default();
         if content.is_empty() {
             return Err(PolishError::InvalidResponse("empty answer".into()));
@@ -459,6 +464,21 @@ mod tests {
             .with_timeout(Duration::from_millis(300));
         let out = p.polish(&clean_up("x"), &no_dict());
         assert!(matches!(out, Err(PolishError::Unreachable(_))), "{out:?}");
+    }
+
+    #[test]
+    fn reuses_client_across_consecutive_requests() {
+        let fake = serve(200, chat("Ready."), Duration::ZERO);
+        let p = polisher(&fake);
+        assert_eq!(
+            p.polish(&clean_up("first"), &no_dict()),
+            Ok("Ready.".into())
+        );
+        assert_eq!(
+            p.polish(&clean_up("second"), &no_dict()),
+            Ok("Ready.".into())
+        );
+        assert_eq!(fake.bodies.lock().expect("lock").len(), 2);
     }
 
     #[test]

@@ -105,68 +105,6 @@ impl Polisher for ConfigurablePolisher {
     }
 }
 
-/// A recorder whose input device can be switched.
-pub trait SwitchableDevice {
-    fn set_device(&mut self, device: Option<String>);
-}
-
-impl SwitchableDevice for CpalRecorder {
-    fn set_device(&mut self, device: Option<String>) {
-        CpalRecorder::set_device(self, device);
-    }
-}
-
-/// A recorder the engine owns while the app keeps a handle to change the microphone.
-/// A device change is only noted and applied at the next start, so saving settings
-/// never waits for a microphone that is still opening.
-pub struct SharedRecorder<R> {
-    recorder: Arc<Mutex<R>>,
-    next_device: Arc<Mutex<Option<Option<String>>>>,
-}
-
-impl<R> Clone for SharedRecorder<R> {
-    fn clone(&self) -> Self {
-        Self {
-            recorder: self.recorder.clone(),
-            next_device: self.next_device.clone(),
-        }
-    }
-}
-
-impl<R> SharedRecorder<R> {
-    pub fn new(recorder: R) -> Self {
-        Self {
-            recorder: Arc::new(Mutex::new(recorder)),
-            next_device: Arc::new(Mutex::new(None)),
-        }
-    }
-
-    /// Uses `device` from the next dictation on. Never blocks on the recorder.
-    pub fn choose_device(&self, device: Option<String>) {
-        *lock(&self.next_device) = Some(device);
-    }
-}
-
-impl<R: Recorder + SwitchableDevice> Recorder for SharedRecorder<R> {
-    fn start(&mut self) -> Result<(), Problem> {
-        let next = lock(&self.next_device).take();
-        let mut recorder = lock(&self.recorder);
-        if let Some(device) = next {
-            recorder.set_device(device);
-        }
-        recorder.start()
-    }
-    fn stop(&mut self) -> Recording {
-        lock(&self.recorder).stop()
-    }
-    fn cancel(&mut self) {
-        lock(&self.recorder).cancel()
-    }
-    fn level(&self) -> f32 {
-        lock(&self.recorder).level()
-    }
-}
-
 /// Asks macOS whether the microphone may be used: `Some(true)` allowed,
 /// `Some(false)` denied, `None` not asked yet.
 type MicrophoneCheck = dyn Fn() -> Option<bool> + Send + Sync;
@@ -267,7 +205,8 @@ pub fn build() -> Services {
         Box::new(move |speech| transcriber_for(speech, &factory_key)),
     ));
     let polisher = Arc::new(ConfigurablePolisher::new(polisher_for(&settings)));
-    let recorder = SharedRecorder::new(CpalRecorder::new(settings.microphone.clone()));
+    let recorder = CpalRecorder::new(settings.microphone.clone());
+    let microphone = recorder.device_handle();
 
     let pipeline = DictationPipeline::new(
         transcriber.clone(),
@@ -279,7 +218,7 @@ pub fn build() -> Services {
     let engine = Engine::spawn(
         EngineDeps {
             recorder: Box::new(PermissionCheckedRecorder::new(
-                recorder.clone(),
+                recorder,
                 Box::new(MacPermissions::microphone_granted),
                 Box::new(MacPermissions::request_microphone),
             )),
@@ -291,7 +230,10 @@ pub fn build() -> Services {
     );
     // The service keeps retrying until macOS allows the listener, so granting the
     // permission later takes effect without a restart.
-    let shortcuts = Arc::new(ShortcutService::spawn(engine.shortcuts.clone()));
+    let shortcuts = Arc::new(ShortcutService::spawn(
+        engine.shortcuts.clone(),
+        Arc::clone(&engine.listening),
+    ));
     if !MacPermissions::accessibility_granted() {
         // Pasting into other apps needs it; macOS's prompt also lists the app.
         MacPermissions::prompt_accessibility();
@@ -304,7 +246,7 @@ pub fn build() -> Services {
         move |s: &Settings| {
             transcriber.apply(&s.speech);
             polisher.replace(polisher_for(s));
-            recorder.choose_device(s.microphone.clone());
+            microphone.choose(s.microphone.clone());
         },
     );
     Services {
@@ -466,14 +408,8 @@ mod tests {
     #[derive(Default)]
     struct Mic {
         started: bool,
-        device: Option<String>,
     }
 
-    impl SwitchableDevice for Mic {
-        fn set_device(&mut self, device: Option<String>) {
-            self.device = device;
-        }
-    }
     impl Recorder for Mic {
         fn start(&mut self) -> Result<(), Problem> {
             self.started = true;
@@ -534,36 +470,5 @@ mod tests {
         rec.cancel();
         assert_eq!(rec.level(), 0.0);
         assert_eq!(requests.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn shared_recorder_delegates_to_the_engine_side() {
-        let app_side = SharedRecorder::new(Mic::default());
-        let mut engine_side: Box<dyn Recorder> = Box::new(app_side.clone());
-        engine_side.start().unwrap();
-        assert_eq!(engine_side.level(), 1.0);
-        assert_eq!(engine_side.stop(), Recording::new(vec![0.5]));
-        engine_side.start().unwrap();
-        engine_side.cancel();
-        assert_eq!(engine_side.level(), 0.0);
-    }
-
-    #[test]
-    fn device_change_applies_at_the_next_start_without_waiting_for_the_recorder() {
-        let app_side = SharedRecorder::new(Mic::default());
-        let mut engine_side = app_side.clone();
-        let busy = lock(&app_side.recorder); // a microphone still opening
-        app_side.choose_device(Some("USB Headset".into())); // must not block
-        drop(busy);
-        assert_eq!(lock(&app_side.recorder).device, None);
-        engine_side.start().unwrap();
-        assert_eq!(
-            lock(&app_side.recorder).device.as_deref(),
-            Some("USB Headset")
-        );
-        engine_side.cancel();
-        lock(&app_side.recorder).device = Some("Other".into());
-        engine_side.start().unwrap();
-        assert_eq!(lock(&app_side.recorder).device.as_deref(), Some("Other"));
     }
 }

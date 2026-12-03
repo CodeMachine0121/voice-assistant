@@ -4,15 +4,15 @@
 //! personal dictionary), few-shot pairs, then the user's content as the final message.
 //! Dictated words and selected text always travel inside tags and are declared data, and
 //! tag-like text inside them is neutralised so it can never close a block early.
-use crate::clean::EchoedTags;
+use crate::clean::{clean_answer, EchoedTags};
 use serde::Serialize;
 use voice_core::{PersonalDictionary, WritingTask};
 
 /// One chat message in the OpenAI-compatible format.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ChatMessage {
-    pub role: &'static str,
-    pub content: String,
+pub(crate) struct ChatMessage {
+    pub(crate) role: &'static str,
+    pub(crate) content: String,
 }
 
 impl ChatMessage {
@@ -177,86 +177,93 @@ const ASK_EXAMPLES: [(&str, &str); 3] = [
     ),
 ];
 
-/// System prompt, few-shot pairs, then the task's content as the final user message.
-pub fn messages(task: &WritingTask<'_>, dictionary: &PersonalDictionary) -> Vec<ChatMessage> {
-    let (rules, examples): (&str, Vec<(WritingTask<'static>, &str)>) = match task {
-        WritingTask::CleanUp { .. } => (
-            CLEANUP_RULES,
-            CLEANUP_EXAMPLES
-                .iter()
-                .map(|&(heard, out)| (WritingTask::CleanUp { heard }, out))
-                .collect(),
-        ),
-        WritingTask::TranslateToEnglish { .. } => (
-            TRANSLATE_RULES,
-            TRANSLATE_EXAMPLES
-                .iter()
-                .map(|&(heard, out)| (WritingTask::TranslateToEnglish { heard }, out))
-                .collect(),
-        ),
-        WritingTask::AskAi {
-            selection: Some(_), ..
-        } => (
-            EDIT_RULES,
-            EDIT_EXAMPLES
-                .iter()
-                .map(|&(instruction, selection, out)| {
-                    (
-                        WritingTask::AskAi {
-                            instruction,
-                            selection: Some(selection),
-                        },
-                        out,
-                    )
-                })
-                .collect(),
-        ),
-        WritingTask::AskAi {
-            selection: None, ..
-        } => (
-            ASK_RULES,
-            ASK_EXAMPLES
-                .iter()
-                .map(|&(instruction, out)| {
-                    (
-                        WritingTask::AskAi {
-                            instruction,
-                            selection: None,
-                        },
-                        out,
-                    )
-                })
-                .collect(),
-        ),
-    };
-    let mut out = vec![ChatMessage::new("system", system_prompt(rules, dictionary))];
-    for (example, answer) in &examples {
-        out.push(ChatMessage::new("user", user_content(example)));
-        out.push(ChatMessage::new("assistant", *answer));
-    }
-    out.push(ChatMessage::new("user", user_content(task)));
-    out
+/// Prompt and reply-cleaning rules bound to a single `WritingTask`.
+pub(crate) struct TaskPrompt {
+    messages: Vec<ChatMessage>,
+    echoed: EchoedTags,
 }
 
-/// The prompt tags the model sometimes echoes back around its answer for `task`.
-pub(crate) fn echoed_tags(task: &WritingTask<'_>) -> EchoedTags {
-    match task {
-        WritingTask::CleanUp { .. } | WritingTask::TranslateToEnglish { .. } => EchoedTags {
-            unwrap: &[TRANSCRIPT],
-            drop: &[],
-        },
-        WritingTask::AskAi {
-            selection: Some(_), ..
-        } => EchoedTags {
-            unwrap: &[SELECTION],
-            drop: &[INSTRUCTION],
-        },
-        WritingTask::AskAi {
-            selection: None, ..
-        } => EchoedTags {
-            unwrap: &[],
-            drop: &[INSTRUCTION],
-        },
+impl TaskPrompt {
+    /// Builds the system prompt, few-shot pairs, user message, and reply-cleaning
+    /// rules for `task`.
+    pub(crate) fn new(task: &WritingTask<'_>, dictionary: &PersonalDictionary) -> Self {
+        let (rules, echoed, examples, user_message): (
+            &str,
+            EchoedTags,
+            Vec<(String, &'static str)>,
+            String,
+        ) = match task {
+            WritingTask::CleanUp { heard } => (
+                CLEANUP_RULES,
+                EchoedTags {
+                    unwrap: &[TRANSCRIPT],
+                    drop: &[],
+                },
+                CLEANUP_EXAMPLES
+                    .iter()
+                    .map(|&(h, out)| (wrap(TRANSCRIPT, h), out))
+                    .collect(),
+                wrap(TRANSCRIPT, heard),
+            ),
+            WritingTask::TranslateToEnglish { heard } => (
+                TRANSLATE_RULES,
+                EchoedTags {
+                    unwrap: &[TRANSCRIPT],
+                    drop: &[],
+                },
+                TRANSLATE_EXAMPLES
+                    .iter()
+                    .map(|&(h, out)| (wrap(TRANSCRIPT, h), out))
+                    .collect(),
+                wrap(TRANSCRIPT, heard),
+            ),
+            WritingTask::AskAi {
+                instruction,
+                selection: Some(selection),
+            } => (
+                EDIT_RULES,
+                EchoedTags {
+                    unwrap: &[SELECTION],
+                    drop: &[INSTRUCTION],
+                },
+                EDIT_EXAMPLES
+                    .iter()
+                    .map(|&(inst, sel, out)| (wrap_edit(inst, sel), out))
+                    .collect(),
+                wrap_edit(instruction, selection),
+            ),
+            WritingTask::AskAi {
+                instruction,
+                selection: None,
+            } => (
+                ASK_RULES,
+                EchoedTags {
+                    unwrap: &[],
+                    drop: &[INSTRUCTION],
+                },
+                ASK_EXAMPLES
+                    .iter()
+                    .map(|&(inst, out)| (wrap(INSTRUCTION, inst), out))
+                    .collect(),
+                wrap(INSTRUCTION, instruction),
+            ),
+        };
+        let mut messages = vec![ChatMessage::new("system", system_prompt(rules, dictionary))];
+        for (example, answer) in examples {
+            messages.push(ChatMessage::new("user", example));
+            messages.push(ChatMessage::new("assistant", answer));
+        }
+        messages.push(ChatMessage::new("user", user_message));
+        Self { messages, echoed }
+    }
+
+    pub(crate) fn messages(&self) -> &[ChatMessage] {
+        &self.messages
+    }
+
+    /// Cleans the model's raw answer using the echoed-tag rules of this task.
+    pub(crate) fn clean_reply(&self, raw: &str) -> String {
+        clean_answer(raw, self.echoed)
     }
 }
 
@@ -270,24 +277,12 @@ fn system_prompt(rules: &str, dictionary: &PersonalDictionary) -> String {
     )
 }
 
-fn user_content(task: &WritingTask<'_>) -> String {
-    match task {
-        WritingTask::CleanUp { heard } | WritingTask::TranslateToEnglish { heard } => {
-            wrap(TRANSCRIPT, heard)
-        }
-        WritingTask::AskAi {
-            instruction,
-            selection: Some(selection),
-        } => format!(
-            "{}\n{}",
-            wrap(INSTRUCTION, instruction),
-            wrap(SELECTION, selection)
-        ),
-        WritingTask::AskAi {
-            instruction,
-            selection: None,
-        } => wrap(INSTRUCTION, instruction),
-    }
+fn wrap_edit(instruction: &str, selection: &str) -> String {
+    format!(
+        "{}\n{}",
+        wrap(INSTRUCTION, instruction),
+        wrap(SELECTION, selection)
+    )
 }
 
 /// Wraps user text as data inside `<name>…</name>`.
@@ -335,6 +330,10 @@ mod tests {
 
     fn dict(words: &[&str]) -> PersonalDictionary {
         PersonalDictionary::from_words(words.iter().copied())
+    }
+
+    fn messages(task: &WritingTask<'_>, dictionary: &PersonalDictionary) -> Vec<ChatMessage> {
+        TaskPrompt::new(task, dictionary).messages().to_vec()
     }
 
     fn clean_up(heard: &str) -> Vec<ChatMessage> {
@@ -588,13 +587,40 @@ mod tests {
     }
 
     #[test]
-    fn ask_without_selection_drops_echoed_instruction_tag_only() {
-        let tags = echoed_tags(&WritingTask::AskAi {
-            instruction: "x",
-            selection: None,
-        });
-        assert!(tags.unwrap.is_empty());
-        assert_eq!(tags.drop, ["instruction"]);
+    fn task_prompt_cleans_echoed_tags_for_each_task_shape() {
+        let empty = dict(&[]);
+        assert_eq!(
+            TaskPrompt::new(&WritingTask::CleanUp { heard: "x" }, &empty)
+                .clean_reply("<transcript>Cleaned.</transcript>"),
+            "Cleaned."
+        );
+        assert_eq!(
+            TaskPrompt::new(&WritingTask::TranslateToEnglish { heard: "x" }, &empty)
+                .clean_reply("<transcript>Translated.</transcript>"),
+            "Translated."
+        );
+        assert_eq!(
+            TaskPrompt::new(
+                &WritingTask::AskAi {
+                    instruction: "x",
+                    selection: Some("y"),
+                },
+                &empty,
+            )
+            .clean_reply("<instruction>x</instruction>\n<selection>Edited.</selection>"),
+            "Edited."
+        );
+        assert_eq!(
+            TaskPrompt::new(
+                &WritingTask::AskAi {
+                    instruction: "x",
+                    selection: None,
+                },
+                &empty,
+            )
+            .clean_reply("<instruction>x</instruction>\n<selection>Keep literal tag.</selection>"),
+            "<selection>Keep literal tag.</selection>"
+        );
     }
 
     // --- Shared ---

@@ -1,13 +1,13 @@
 //! The eframe app: owns the windows and the menu-bar icon, and moves messages
 //! between the engine, the tray and the view-model. Drawing and OS glue only.
 use crate::model::AppModel;
-use crate::result_popup::{PopupAction, COPIED_FEEDBACK};
-use crate::tray::{tray_appearance, Tray, TrayCommand};
+use crate::result_popup::PopupAction;
+use crate::tray::{Tray, TrayAppearance, TrayCommand};
 use crate::ui;
 use crate::wiring::Services;
 use crossbeam_channel::{unbounded, Receiver};
 use eframe::egui::{self, ViewportCommand};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub struct VoiceApp {
     services: Services,
@@ -47,11 +47,11 @@ impl VoiceApp {
 impl eframe::App for VoiceApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = Instant::now();
-        take_in_messages(ctx, &mut self.model, &self.services, &self.commands, now);
+        let tray = take_in_messages(ctx, &mut self.model, &self.services, &self.commands, now);
         // The menu-bar icon is not an egui window, so it follows the status here,
         // where time passing is noticed even while `ui` is skipped.
-        if let Some(tray) = &mut self.tray {
-            tray.show(tray_appearance(&self.model.indicator.effective_status(now)));
+        if let Some(icon) = &mut self.tray {
+            icon.show(tray);
         }
     }
 
@@ -85,6 +85,7 @@ impl eframe::App for VoiceApp {
             && ui::history::show(
                 &ctx,
                 &self.model.history,
+                &mut self.model.history_view,
                 &mut self.model.history_focus,
                 now,
             )
@@ -109,20 +110,15 @@ fn apply_popup_action(
     action: PopupAction,
     now: Instant,
 ) {
-    match action {
-        PopupAction::Copy => {
-            if let Some(text) = model.mark_popup_copied(now) {
-                ctx.copy_text(text);
-                ctx.request_repaint_after(COPIED_FEEDBACK + Duration::from_millis(20));
-            }
-        }
-        PopupAction::ToggleSelection => {
-            model.toggle_popup_selection();
-        }
-        PopupAction::Close => {
-            model.close_result_popup(services);
-            ctx.send_viewport_cmd_to(ui::result_popup::id(), ViewportCommand::Close);
-        }
+    let outcome = model.handle_popup_action(services, action, now);
+    if let Some(text) = outcome.copy_text {
+        ctx.copy_text(text);
+    }
+    if let Some(wait) = outcome.repaint_after {
+        ctx.request_repaint_after(wait);
+    }
+    if outcome.close_viewport {
+        ctx.send_viewport_cmd_to(ui::result_popup::id(), ViewportCommand::Close);
     }
     ctx.request_repaint();
 }
@@ -139,42 +135,30 @@ fn take_in_messages(
     services: &Services,
     commands: &Receiver<TrayCommand>,
     now: Instant,
-) {
-    let mut changed = model.drain_statuses(services, now);
-    for command in commands.try_iter() {
-        changed = true;
-        model.handle_command(command, services, now);
-    }
-    if model.quit_requested {
+) -> TrayAppearance {
+    let plan = model.tick(services, commands, now);
+    if plan.quit {
         ctx.send_viewport_cmd(ViewportCommand::Close);
-        return;
+        return plan.tray;
     }
-    let expired = model.status_expired(now);
-    let popup_paint = model.popup_needs_paint(now);
     let hidden = ctx.input(|i| i.viewport().visible() == Some(false));
-    if (changed || expired || popup_paint) && hidden {
+    if plan.paint_while_hidden && hidden {
         ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
         ctx.request_repaint();
     }
-    let indicator_wait = model
-        .indicator
-        .time_to_expiry(now)
-        .map(|wait| wait + Duration::from_millis(20));
-    let popup_wait = model.result_popup.next_repaint(now);
-    let next_wait = match (indicator_wait, popup_wait) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
-    if let Some(wait) = next_wait {
+    if let Some(wait) = plan.next_repaint {
         ctx.request_repaint_after(wait);
     }
+    plan.tray
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::result_popup::COPIED_FEEDBACK;
     use crate::wiring::testing::{test_services, FocusMove};
     use eframe::egui::{RawInput, ViewportId, ViewportInfo};
+    use std::time::Duration;
 
     /// Runs only the app logic, as eframe does while the root window counts as
     /// hidden (`occluded`), and returns the root window's commands.
@@ -205,7 +189,7 @@ mod tests {
             },
         );
         let output = ctx.run_logic(&input, |ctx| {
-            take_in_messages(ctx, model, services, commands, now)
+            let _ = take_in_messages(ctx, model, services, commands, now);
         });
         let root = output
             .viewport_commands
@@ -296,7 +280,7 @@ mod tests {
         ctx.set_request_repaint_callback(move |info| seen.lock().unwrap().push(info.delay));
 
         let _ = ctx.run_logic(&RawInput::default(), |ctx| {
-            take_in_messages(ctx, &mut model, &services, &rx, now)
+            let _ = take_in_messages(ctx, &mut model, &services, &rx, now);
         });
 
         let wait = model.indicator.time_to_expiry(now).unwrap();
@@ -397,7 +381,7 @@ mod tests {
         ctx.set_request_repaint_callback(move |info| seen.lock().unwrap().push(info.delay));
 
         let _ = ctx.run_logic(&RawInput::default(), |ctx| {
-            take_in_messages(ctx, &mut model, &services, &rx, now)
+            let _ = take_in_messages(ctx, &mut model, &services, &rx, now);
         });
 
         let popup_wait = model.result_popup.next_repaint(now).unwrap();

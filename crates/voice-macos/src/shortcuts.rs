@@ -1,7 +1,7 @@
 //! Global shortcut listener: a `CGEventTap` on its own thread.
 //!
 //! The tap thread only decodes events, forwards them to [`KeyInterpreter`] and
-//! drops the ones it says to consume (the Space of a combo shortcut); every
+//! drops the ones it says to consume (combo Space or Escape while listening); every
 //! mapping rule lives there.
 //!
 //! The tap is created through the C API directly: it also listens to trackpad
@@ -238,10 +238,13 @@ pub struct EventTapShortcuts;
 impl EventTapShortcuts {
     /// Fails with `Problem::AccessibilityPermission` when macOS refuses the tap
     /// (Input Monitoring / Accessibility not granted).
-    pub fn start(sink: Sender<ShortcutEvent>) -> Result<ShortcutListener, Problem> {
+    pub fn start(
+        sink: Sender<ShortcutEvent>,
+        listening: Arc<AtomicBool>,
+    ) -> Result<ShortcutListener, Problem> {
         let shared = Arc::new(Shared {
             interpreter: Mutex::new(KeyInterpreter::new()),
-            around: Box::new(SystemSurroundings),
+            around: Box::new(SystemSurroundings::new(listening)),
             sink,
             stopped: AtomicBool::new(false),
         });
@@ -524,9 +527,10 @@ mod tests {
         );
     }
 
-    /// No secure input; the frontmost app is whatever the cell says right now.
+    /// No secure input; the frontmost app and listening state come from atomics.
     struct World {
         app: std::sync::atomic::AtomicI32,
+        listening: AtomicBool,
     }
 
     impl Surroundings for Arc<World> {
@@ -535,6 +539,9 @@ mod tests {
         }
         fn frontmost_app(&self) -> Option<i32> {
             Some(self.app.load(Ordering::SeqCst))
+        }
+        fn is_listening(&self) -> bool {
+            self.listening.load(Ordering::Acquire)
         }
     }
 
@@ -550,7 +557,10 @@ mod tests {
     }
 
     fn shared() -> (Shared, crossbeam_channel::Receiver<ShortcutEvent>) {
-        shared_in(Arc::new(World { app: 1.into() }))
+        shared_in(Arc::new(World {
+            app: 1.into(),
+            listening: AtomicBool::new(false),
+        }))
     }
 
     fn at(millis: u64) -> Duration {
@@ -616,7 +626,10 @@ mod tests {
 
     #[test]
     fn command_tab_to_another_app_is_not_a_tap() {
-        let world = Arc::new(World { app: 1.into() });
+        let world = Arc::new(World {
+            app: 1.into(),
+            listening: AtomicBool::new(false),
+        });
         let (shared, events) = shared_in(Arc::clone(&world));
 
         shared.handle(decode(FLAGS_CHANGED, 54, 0x0010_0010, 0, at(0)));
@@ -628,7 +641,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_space_of_a_combo_shortcut_is_dropped() {
+    fn only_the_space_of_a_combo_shortcut_is_dropped_while_not_listening() {
         let (shared, events) = shared();
 
         let dropped = [
@@ -637,16 +650,51 @@ mod tests {
             shared.handle(decode(KEY_UP, 49, 0x0008_0040, 0, at(20))),
             shared.handle(decode(FLAGS_CHANGED, 61, 0, 0, at(30))),
             shared.handle(decode(KEY_DOWN, 53, 0, 0, T)),
+            shared.handle(decode(KEY_UP, 53, 0, 0, at(40))),
             shared.handle(decode(5, 0, 0, 0, at(100))),
         ];
 
-        assert_eq!(dropped, [false, true, true, false, false, false]);
+        assert_eq!(dropped, [false, true, true, false, false, false, false]);
         assert_eq!(
             events.try_iter().collect::<Vec<_>>(),
+            [ShortcutEvent::ActionTapped(Action::AskAi)]
+        );
+    }
+
+    #[test]
+    fn escape_is_dropped_and_forwarded_only_while_listening() {
+        let world = Arc::new(World {
+            app: 1.into(),
+            listening: AtomicBool::new(false),
+        });
+        let (shared, events) = shared_in(Arc::clone(&world));
+
+        let idle_down = shared.handle(decode(KEY_DOWN, 53, 0, 0, at(0)));
+        let idle_up = shared.handle(decode(KEY_UP, 53, 0, 0, at(10)));
+
+        world.listening.store(true, Ordering::Release);
+        let cancel_down = shared.handle(decode(KEY_DOWN, 53, 0, 0, at(20)));
+        world.listening.store(false, Ordering::Release);
+        let cancel_repeat = shared.handle(decode(KEY_DOWN, 53, 0, 1, at(30)));
+        let cancel_up = shared.handle(decode(KEY_UP, 53, 0, 0, at(40)));
+        let after_down = shared.handle(decode(KEY_DOWN, 53, 0, 0, at(50)));
+        let after_up = shared.handle(decode(KEY_UP, 53, 0, 0, at(60)));
+
+        assert_eq!(
             [
-                ShortcutEvent::ActionTapped(Action::AskAi),
-                ShortcutEvent::EscapePressed
-            ]
+                idle_down,
+                idle_up,
+                cancel_down,
+                cancel_repeat,
+                cancel_up,
+                after_down,
+                after_up,
+            ],
+            [false, false, true, true, true, false, false]
+        );
+        assert_eq!(
+            events.try_iter().collect::<Vec<_>>(),
+            [ShortcutEvent::EscapePressed]
         );
     }
 
@@ -694,7 +742,7 @@ mod tests {
     #[test]
     fn starting_either_listens_or_reports_missing_permission() {
         let (sink, events) = crossbeam_channel::unbounded();
-        let started = EventTapShortcuts::start(sink);
+        let started = EventTapShortcuts::start(sink, Arc::new(AtomicBool::new(false)));
 
         match started {
             Ok(listener) => {

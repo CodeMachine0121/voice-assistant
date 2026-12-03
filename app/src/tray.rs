@@ -19,7 +19,9 @@ pub struct TrayAppearance {
 
 pub fn tray_appearance(status: &Status) -> TrayAppearance {
     let (state, title, rgb): (String, &str, [u8; 3]) = match status {
-        Status::Idle | Status::TaskCompleted(_) => ("idle".into(), "", [140, 140, 146]),
+        Status::Idle | Status::Cancelled | Status::TaskCompleted(_) => {
+            ("idle".into(), "", [140, 140, 146])
+        }
         Status::Listening { action, .. } => (
             format!("listening ({})", action.label()),
             "Listening",
@@ -31,7 +33,6 @@ pub fn tray_appearance(status: &Status) -> TrayAppearance {
             [245, 166, 35],
         ),
         Status::Done => ("done".into(), "Done", [52, 199, 89]),
-        Status::Cancelled => ("cancelled".into(), "Cancelled", [140, 140, 146]),
         Status::Problem(problem) => (problem.to_string(), "Problem", [255, 59, 48]),
     };
     TrayAppearance {
@@ -176,7 +177,7 @@ mod tests {
             "Voice Assistant – working (English)"
         );
         assert_eq!(tip(Status::Done), "Voice Assistant – done");
-        assert_eq!(tip(Status::Cancelled), "Voice Assistant – cancelled");
+        assert_eq!(tip(Status::Cancelled), "Voice Assistant – idle");
     }
 
     #[test]
@@ -202,7 +203,10 @@ mod tests {
         });
         assert_eq!(tray_appearance(&completed), tray_appearance(&Status::Idle));
         assert_eq!(tray_appearance(&Status::Done).title, "Done");
-        assert_eq!(tray_appearance(&Status::Cancelled).title, "Cancelled");
+        assert_eq!(
+            tray_appearance(&Status::Cancelled),
+            tray_appearance(&Status::Idle)
+        );
     }
 
     #[test]

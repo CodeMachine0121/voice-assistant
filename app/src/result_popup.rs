@@ -63,11 +63,15 @@ struct OpenPopup {
     copied_at: Option<Instant>,
 }
 
-/// Owns the open/closed state and timers of the result pop-up.
+/// Owns the open/closed state, timers, and repaint tracking of the result pop-up.
 #[derive(Debug, Clone, Default)]
 pub struct ResultPopupState {
     open: Option<OpenPopup>,
     next_generation: u64,
+    /// Whether an active animation or feedback timer was running on the previous poll.
+    timer_active: bool,
+    /// Whether a state change happened since the last polled frame.
+    dirty: bool,
 }
 
 impl ResultPopupState {
@@ -81,11 +85,19 @@ impl ResultPopupState {
             selection_expanded: false,
             copied_at: None,
         });
+        self.timer_active = true;
+        self.dirty = true;
     }
 
     /// Closes the pop-up; returns `true` if it was open.
     pub fn close(&mut self) -> bool {
-        self.open.take().is_some()
+        if self.open.take().is_some() {
+            self.timer_active = false;
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn is_open(&self) -> bool {
@@ -97,6 +109,7 @@ impl ResultPopupState {
         if let Some(open) = &mut self.open {
             if open.task.selection.is_some() {
                 open.selection_expanded = !open.selection_expanded;
+                self.dirty = true;
             }
         }
     }
@@ -105,7 +118,19 @@ impl ResultPopupState {
     pub fn mark_copied(&mut self, now: Instant) -> Option<String> {
         let open = self.open.as_mut()?;
         open.copied_at = Some(now);
+        self.timer_active = true;
+        self.dirty = true;
         Some(open.task.result.clone())
+    }
+
+    /// `true` while the pop-up has a pending state change, an active animation/feedback
+    /// timer, or on the exact frame a timer finishes so hidden viewports paint the settled state.
+    pub fn poll_paint(&mut self, now: Instant) -> bool {
+        let active = self.next_repaint(now).is_some();
+        let dirty = std::mem::take(&mut self.dirty);
+        let paint = dirty || active || self.timer_active;
+        self.timer_active = active;
+        paint
     }
 
     /// Computes what should be drawn at `now`; `None` when closed.
@@ -427,5 +452,34 @@ mod tests {
         assert!(!view.copied);
         assert!(!view.selection.unwrap().expanded);
         assert_eq!(view.result, "Result 2");
+    }
+
+    #[test]
+    fn poll_paint_tracks_dirty_changes_timers_and_settled_frame() {
+        let t0 = Instant::now();
+        let mut state = ResultPopupState::default();
+        assert!(!state.poll_paint(t0));
+
+        state.open(sample_task(None, "Answer."), t0);
+        assert!(state.poll_paint(t0));
+        let settled = t0 + SLIDE_DURATION;
+        assert!(state.poll_paint(settled), "paints final settled frame");
+        assert!(!state.poll_paint(settled), "idle once settled");
+
+        // Toggling without a selection is a no-op and does not dirty the state.
+        state.toggle_selection();
+        assert!(!state.poll_paint(settled));
+
+        // Copying activates feedback and fires once more when feedback expires.
+        assert!(state.mark_copied(settled).is_some());
+        assert!(state.poll_paint(settled));
+        let expired = settled + COPIED_FEEDBACK;
+        assert!(state.poll_paint(expired));
+        assert!(!state.poll_paint(expired));
+
+        // Closing dirties once then returns to idle.
+        assert!(state.close());
+        assert!(state.poll_paint(expired));
+        assert!(!state.poll_paint(expired));
     }
 }

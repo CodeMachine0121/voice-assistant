@@ -21,8 +21,8 @@ pub struct ShortcutService;
 impl ShortcutService {
     /// Spawns the supervisor using the real event tap, retrying every
     /// [`RETRY_INTERVAL`] while macOS refuses it.
-    pub fn spawn(sink: Sender<ShortcutEvent>) -> ShortcutHandle {
-        Self::spawn_with(sink, EventTapShortcuts::start, RETRY_INTERVAL)
+    pub fn spawn(sink: Sender<ShortcutEvent>, listening: Arc<AtomicBool>) -> ShortcutHandle {
+        Self::spawn_with(sink, listening, EventTapShortcuts::start, RETRY_INTERVAL)
     }
 
     /// Spawns the supervisor with an injected `start` function and retry interval.
@@ -30,17 +30,19 @@ impl ShortcutService {
     /// The listener is created and dropped on the supervisor thread only.
     pub(crate) fn spawn_with<L, F>(
         sink: Sender<ShortcutEvent>,
+        engine_listening: Arc<AtomicBool>,
         start: F,
         retry: Duration,
     ) -> ShortcutHandle
     where
         L: 'static,
-        F: FnMut(Sender<ShortcutEvent>) -> Result<L, Problem> + Send + 'static,
+        F: FnMut(Sender<ShortcutEvent>, Arc<AtomicBool>) -> Result<L, Problem> + Send + 'static,
     {
         let (stop_tx, stop) = unbounded();
         let listening = Arc::new(AtomicBool::new(false));
         let supervisor = Supervisor {
             sink,
+            engine_listening,
             start,
             retry,
             stop,
@@ -61,6 +63,7 @@ impl ShortcutService {
 
 struct Supervisor<F> {
     sink: Sender<ShortcutEvent>,
+    engine_listening: Arc<AtomicBool>,
     start: F,
     retry: Duration,
     /// Closes when the handle is dropped; nothing is ever sent on it.
@@ -70,7 +73,7 @@ struct Supervisor<F> {
 
 impl<L, F> Supervisor<F>
 where
-    F: FnMut(Sender<ShortcutEvent>) -> Result<L, Problem>,
+    F: FnMut(Sender<ShortcutEvent>, Arc<AtomicBool>) -> Result<L, Problem>,
 {
     fn run(mut self) {
         let mut failures: u32 = 0;
@@ -92,7 +95,7 @@ where
 
     /// One try at starting the listener.
     fn attempt(&mut self, failures: &mut u32) -> Option<L> {
-        match (self.start)(self.sink.clone()) {
+        match (self.start)(self.sink.clone(), Arc::clone(&self.engine_listening)) {
             Ok(listener) => {
                 if *failures > 0 {
                     log::info!("global shortcuts available after {failures} failed attempt(s)");
@@ -176,10 +179,11 @@ mod tests {
     fn start_after(
         refusals: usize,
         log: &Arc<Log>,
-    ) -> impl FnMut(Sender<ShortcutEvent>) -> Result<FakeListener, Problem> + Send {
+    ) -> impl FnMut(Sender<ShortcutEvent>, Arc<AtomicBool>) -> Result<FakeListener, Problem> + Send
+    {
         let mut refusals_left = refusals;
         let log = Arc::clone(log);
-        move |sink| {
+        move |sink, _listening| {
             *log.attempts.lock().unwrap() += 1;
             if refusals_left == 0 {
                 let _ = sink.send(ShortcutEvent::ActionTapped(Action::Dictate));
@@ -194,7 +198,12 @@ mod tests {
     fn spawn(refusals: usize, retry: Duration) -> (ShortcutHandle, Arc<Log>) {
         let log = Arc::new(Log::default());
         let (sink, _) = unbounded();
-        let handle = ShortcutService::spawn_with(sink, start_after(refusals, &log), retry);
+        let handle = ShortcutService::spawn_with(
+            sink,
+            Arc::new(AtomicBool::new(false)),
+            start_after(refusals, &log),
+            retry,
+        );
         (handle, log)
     }
 
@@ -250,7 +259,12 @@ mod tests {
         let log = Arc::new(Log::default());
         let (sink, events) = unbounded();
 
-        let _handle = ShortcutService::spawn_with(sink, start_after(0, &log), NEVER);
+        let _handle = ShortcutService::spawn_with(
+            sink,
+            Arc::new(AtomicBool::new(false)),
+            start_after(0, &log),
+            NEVER,
+        );
 
         assert_eq!(
             events.recv_timeout(WAIT),
@@ -302,13 +316,46 @@ mod tests {
         assert!(!listening.load(Ordering::SeqCst));
     }
 
+    #[test]
+    fn forwards_shared_listening_flag_across_retries() {
+        let engine_listening = Arc::new(AtomicBool::new(false));
+        let received = Arc::new(Mutex::new(Vec::<Arc<AtomicBool>>::new()));
+        let seen = Arc::clone(&received);
+        let mut attempts = 0usize;
+        let (sink, _) = unbounded();
+
+        let handle = ShortcutService::spawn_with(
+            sink,
+            Arc::clone(&engine_listening),
+            move |_sink, flag| {
+                seen.lock().unwrap().push(flag);
+                attempts += 1;
+                if attempts == 1 {
+                    Err(Problem::AccessibilityPermission)
+                } else {
+                    Ok(())
+                }
+            },
+            FAST,
+        );
+
+        wait_until("listening", || handle.is_listening());
+        let flags = received.lock().unwrap();
+        assert_eq!(flags.len(), 2);
+        assert!(flags
+            .iter()
+            .all(|flag| Arc::ptr_eq(flag, &engine_listening)));
+        engine_listening.store(true, Ordering::Release);
+        assert!(flags[1].load(Ordering::Acquire));
+    }
+
     /// Talks to the real window server: whether the tap may be created depends on
     /// the Input Monitoring permission of the process running the tests.
     #[test]
     fn real_service_starts_and_stops_cleanly() {
         let (sink, events) = unbounded();
 
-        let handle = ShortcutService::spawn(sink);
+        let handle = ShortcutService::spawn(sink, Arc::new(AtomicBool::new(false)));
         drop(handle);
 
         assert!(events.try_recv().is_err());

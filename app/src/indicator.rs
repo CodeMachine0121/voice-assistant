@@ -4,7 +4,7 @@ use eframe::egui::{Pos2, Vec2};
 use std::time::{Duration, Instant};
 use voice_core::{Action, Status};
 
-/// How long Done and Cancelled stay visible.
+/// How long Done stays visible.
 pub const SHORT_MESSAGE: Duration = Duration::from_secs(2);
 /// How long a Problem stays visible.
 pub const PROBLEM_MESSAGE: Duration = Duration::from_secs(5);
@@ -18,7 +18,6 @@ pub enum IndicatorKind {
     Listening,
     Working,
     Done,
-    Cancelled,
     Problem,
 }
 
@@ -53,11 +52,13 @@ pub fn working_text(action: Action) -> &'static str {
 /// How long `status` stays on screen; `None` = until the status changes.
 pub fn display_duration(status: &Status) -> Option<Duration> {
     match status {
-        Status::Done | Status::Cancelled => Some(SHORT_MESSAGE),
+        Status::Done => Some(SHORT_MESSAGE),
         Status::Problem(_) => Some(PROBLEM_MESSAGE),
-        Status::Idle | Status::Listening { .. } | Status::Working(_) | Status::TaskCompleted(_) => {
-            None
-        }
+        Status::Idle
+        | Status::Cancelled
+        | Status::Listening { .. }
+        | Status::Working(_)
+        | Status::TaskCompleted(_) => None,
     }
 }
 
@@ -72,7 +73,7 @@ pub fn indicator_view(status: &Status, listening_for: Duration) -> Option<Indica
         elapsed: None,
     };
     Some(match status {
-        Status::Idle | Status::TaskCompleted(_) => return None,
+        Status::Idle | Status::Cancelled | Status::TaskCompleted(_) => return None,
         Status::Listening { action, level } => IndicatorView {
             kind: IndicatorKind::Listening,
             text: String::new(),
@@ -82,7 +83,6 @@ pub fn indicator_view(status: &Status, listening_for: Duration) -> Option<Indica
         },
         Status::Working(action) => plain(IndicatorKind::Working, working_text(*action).into()),
         Status::Done => plain(IndicatorKind::Done, "Done".into()),
-        Status::Cancelled => plain(IndicatorKind::Cancelled, "Cancelled".into()),
         Status::Problem(problem) => plain(IndicatorKind::Problem, problem.to_string()),
     })
 }
@@ -111,6 +111,8 @@ pub struct IndicatorState {
     since: Instant,
     /// When the current listening began; `None` unless listening.
     listening_since: Option<Instant>,
+    /// The effective status last observed by `take_expiry`, to detect time-based expiry once.
+    noticed_status: Status,
 }
 
 impl IndicatorState {
@@ -119,6 +121,7 @@ impl IndicatorState {
             status: Status::Idle,
             since: now,
             listening_since: None,
+            noticed_status: Status::Idle,
         }
     }
 
@@ -163,6 +166,14 @@ impl IndicatorState {
         let limit = display_duration(&self.status)?;
         let elapsed = now.saturating_duration_since(self.since);
         (elapsed < limit).then(|| limit - elapsed)
+    }
+
+    /// `true` once when a timed message has expired back to Idle by time passing alone.
+    pub fn take_expiry(&mut self, now: Instant) -> bool {
+        let status = self.effective_status(now);
+        let expired = status != self.noticed_status && status == Status::Idle;
+        self.noticed_status = status;
+        expired
     }
 }
 
@@ -252,11 +263,15 @@ mod tests {
     }
 
     #[test]
-    fn done_and_cancelled_have_their_own_text() {
+    fn done_shows_its_text() {
         assert_eq!(view_of(&Status::Done).kind, IndicatorKind::Done);
         assert_eq!(view_of(&Status::Done).text, "Done");
-        assert_eq!(view_of(&Status::Cancelled).kind, IndicatorKind::Cancelled);
-        assert_eq!(view_of(&Status::Cancelled).text, "Cancelled");
+    }
+
+    #[test]
+    fn cancelled_hides_the_indicator_immediately() {
+        assert_eq!(indicator_view(&Status::Cancelled, Duration::ZERO), None);
+        assert_eq!(display_duration(&Status::Cancelled), None);
     }
 
     #[test]
@@ -281,7 +296,7 @@ mod tests {
         assert_eq!(display_duration(&listening(Action::Dictate, 0.0)), None);
         assert_eq!(display_duration(&Status::Working(Action::Dictate)), None);
         assert_eq!(display_duration(&Status::Done), Some(secs(2)));
-        assert_eq!(display_duration(&Status::Cancelled), Some(secs(2)));
+        assert_eq!(display_duration(&Status::Cancelled), None);
         assert_eq!(
             display_duration(&Status::Problem(Problem::NoSpeech)),
             Some(secs(5))
@@ -345,9 +360,25 @@ mod tests {
         let t0 = Instant::now();
         let mut state = IndicatorState::new(t0);
         state.set_status(Status::Done, t0);
-        state.set_status(Status::Cancelled, t0 + secs(1));
-        assert!(state.view(t0 + Duration::from_millis(2500)).is_some());
+        state.set_status(Status::Problem(Problem::NoSpeech), t0 + secs(1));
+        assert!(state.view(t0 + secs(5)).is_some());
+        assert_eq!(state.view(t0 + secs(6)), None);
+    }
+
+    #[test]
+    fn cancelled_hides_immediately_and_restarts_next_dictation_at_zero() {
+        let t0 = Instant::now();
+        let mut state = IndicatorState::new(t0);
+        state.set_status(listening(Action::Dictate, 0.3), t0);
+        state.set_status(Status::Cancelled, t0 + secs(3));
         assert_eq!(state.view(t0 + secs(3)), None);
+        assert_eq!(state.time_to_expiry(t0 + secs(3)), None);
+
+        state.set_status(listening(Action::Dictate, 0.2), t0 + secs(4));
+        let view = state.view(t0 + secs(4)).unwrap();
+        assert_eq!(view.kind, IndicatorKind::Listening);
+        assert_eq!(view.action, Some(Action::Dictate));
+        assert_eq!(view.elapsed.as_deref(), Some("0:00"));
     }
 
     #[test]
@@ -417,5 +448,22 @@ mod tests {
         state.set_status(listening(Action::Dictate, 0.2), t0);
         state.set_status(Status::Working(Action::Dictate), t0 + secs(3));
         assert_eq!(state.view(t0 + secs(4)).unwrap().elapsed, None);
+    }
+
+    #[test]
+    fn take_expiry_fires_once_when_a_timed_message_runs_out() {
+        let t0 = Instant::now();
+        let mut state = IndicatorState::new(t0);
+        assert!(!state.take_expiry(t0));
+
+        state.set_status(Status::Done, t0);
+        assert!(!state.take_expiry(t0));
+
+        let expired_at = t0 + state.time_to_expiry(t0).unwrap();
+        assert!(state.take_expiry(expired_at));
+        assert!(!state.take_expiry(expired_at));
+
+        state.set_status(Status::Working(Action::Dictate), expired_at);
+        assert!(!state.take_expiry(expired_at + secs(600)));
     }
 }
