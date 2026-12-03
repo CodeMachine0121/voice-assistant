@@ -5,6 +5,7 @@ use crate::{
     SelectionReader, SessionController, Settings, ShortcutEvent, Status,
 };
 use crossbeam_channel::{never, select, tick, unbounded, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,6 +27,14 @@ pub struct EngineHandle {
     pub shortcuts: Sender<ShortcutEvent>,
     pub settings: Sender<Settings>,
     pub status: Receiver<Status>,
+    /// True while a recording session is active (from start until stopped, discarded, cancelled, or failed).
+    pub listening: Arc<AtomicBool>,
+}
+
+impl EngineHandle {
+    pub fn is_listening(&self) -> bool {
+        self.listening.load(Ordering::Acquire)
+    }
 }
 
 pub struct Engine;
@@ -43,6 +52,7 @@ impl Engine {
         let (shortcuts_tx, shortcuts) = unbounded();
         let (settings_tx, settings) = unbounded();
         let (status_tx, status_rx) = unbounded();
+        let listening = Arc::new(AtomicBool::new(false));
         let worker = Worker {
             controller: SessionController::new(),
             recorder: deps.recorder,
@@ -52,6 +62,7 @@ impl Engine {
             settings: deps.settings,
             shortcuts,
             status: status_tx,
+            listening: Arc::clone(&listening),
             on_status,
         };
         thread::Builder::new()
@@ -62,6 +73,7 @@ impl Engine {
             shortcuts: shortcuts_tx,
             settings: settings_tx,
             status: status_rx,
+            listening,
         }
     }
 }
@@ -76,6 +88,7 @@ struct Worker {
     settings: Settings,
     shortcuts: Receiver<ShortcutEvent>,
     status: Sender<Status>,
+    listening: Arc<AtomicBool>,
     on_status: Box<dyn Fn() + Send>,
 }
 
@@ -96,6 +109,7 @@ impl Worker {
                 recv(ticker) -> _ => self.handle(ControllerEvent::Tick),
             }
         }
+        self.listening.store(false, Ordering::Release);
         if self.controller.is_listening() {
             self.recorder.cancel();
         }
@@ -124,6 +138,7 @@ impl Worker {
         match command {
             Command::StartRecording(action) => self.start(action),
             Command::StopAndProcess => {
+                self.listening.store(false, Ordering::Release);
                 let running = self.running.take();
                 // Show Working before the microphone closes: closing it can take a moment
                 // (Bluetooth headsets), and the indicator must stop counting right away.
@@ -148,11 +163,13 @@ impl Worker {
                     .handle(ControllerEvent::ProcessingFinished, Instant::now());
             }
             Command::Discard => {
+                self.listening.store(false, Ordering::Release);
                 self.running = None;
                 self.recorder.cancel();
                 self.publish(Status::Idle);
             }
             Command::Cancel => {
+                self.listening.store(false, Ordering::Release);
                 self.running = None;
                 self.recorder.cancel();
                 self.publish(Status::Cancelled);
@@ -168,6 +185,7 @@ impl Worker {
             Err(problem) => return self.abandon_start(problem),
         };
         self.running = Some(prepared);
+        self.listening.store(true, Ordering::Release);
         // Show the indicator before the microphone opens: opening it can take
         // a noticeable moment (first use, Bluetooth headsets).
         self.publish(Status::Listening { action, level: 0.0 });
@@ -178,6 +196,7 @@ impl Worker {
 
     /// The action never began: forget it entirely and tell the user why.
     fn abandon_start(&mut self, problem: Problem) {
+        self.listening.store(false, Ordering::Release);
         self.running = None;
         self.controller
             .handle(ControllerEvent::RecordingFailed, Instant::now());
@@ -199,7 +218,7 @@ mod tests {
     };
     use crate::rules::MAX_SELECTION_CHARS;
     use crate::{History, PolishError, Recording, TaskResult, TranscribeError};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     use std::sync::Mutex;
     use Action::{AskAi, Dictate, DictateInEnglish};
     use ShortcutEvent::{ActionTapped, EscapePressed};
@@ -258,6 +277,7 @@ mod tests {
         handle: EngineHandle,
         recorder: Arc<Mutex<RecorderLog>>,
         selection: Arc<FakeSelectionReader>,
+        polisher: Arc<FakePolisher>,
         inserter: Arc<FakeInserter>,
         store: Arc<FakeStore>,
         notified: Arc<AtomicUsize>,
@@ -288,12 +308,13 @@ mod tests {
     impl Rig {
         fn new(options: Options) -> Self {
             let recorder = Arc::new(Mutex::new(RecorderLog::default()));
+            let polisher = FakePolisher::new(options.answer);
             let inserter = FakeInserter::new(Ok(()));
             let store = FakeStore::new(History::default());
             let notified = Arc::new(AtomicUsize::new(0));
             let pipeline = DictationPipeline::new(
                 options.transcriber,
-                FakePolisher::new(options.answer),
+                polisher.clone(),
                 inserter.clone(),
                 store.clone(),
             );
@@ -319,6 +340,7 @@ mod tests {
                 handle,
                 recorder,
                 selection: options.selection,
+                polisher,
                 inserter,
                 store,
                 notified,
@@ -506,6 +528,7 @@ mod tests {
         rig.tap(AskAi);
 
         assert_eq!(rig.next_raw(), Status::Problem(Problem::SelectionTooLong));
+        assert!(!rig.handle.is_listening());
         assert_eq!(rig.log(|l| l.starts), 0);
         assert!(rig.inserter.inserted().is_empty());
         assert!(rig.store.saved().is_empty());
@@ -605,34 +628,132 @@ mod tests {
 
         rig.tap(Dictate);
         rig.expect_listening(Dictate);
+        assert!(rig.handle.is_listening());
         rig.tap(Dictate);
 
         assert_eq!(rig.next_status(), Status::Idle);
+        assert!(!rig.handle.is_listening());
         assert_eq!(rig.log(|l| (l.stops, l.cancels)), (0, 1));
         assert!(rig.inserter.inserted().is_empty());
     }
 
     #[test]
-    fn escape_cancels_and_records_nothing() {
+    fn escape_cancels_every_action_without_calling_speech_or_assistant() {
+        for action in Action::ALL {
+            let transcriber = FakeTranscriber::new(Ok("hello team"));
+            let rig = Rig::new(Options {
+                transcriber: transcriber.clone(),
+                ..Options::default()
+            });
+            assert!(!rig.handle.is_listening());
+
+            rig.tap(action);
+            rig.expect_listening(action);
+            assert!(rig.handle.is_listening());
+            hold(Duration::from_millis(550));
+            rig.escape();
+
+            assert_eq!(rig.next_status(), Status::Cancelled, "{action:?}");
+            assert!(!rig.handle.is_listening(), "{action:?}");
+            assert_eq!(rig.log(|l| (l.stops, l.cancels)), (0, 1), "{action:?}");
+            assert_eq!(
+                transcriber.calls(),
+                0,
+                "nothing reaches the speech provider ({action:?})"
+            );
+            assert!(
+                rig.polisher.calls().is_empty(),
+                "nothing reaches the writing assistant ({action:?})"
+            );
+            assert!(rig.inserter.inserted().is_empty(), "{action:?}");
+            assert!(rig.store.saved().is_empty(), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn escape_cancels_immediately_before_minimum_duration() {
         let transcriber = FakeTranscriber::new(Ok("hello team"));
         let rig = Rig::new(Options {
             transcriber: transcriber.clone(),
             ..Options::default()
         });
 
-        rig.tap(AskAi);
-        rig.expect_listening(AskAi);
+        rig.tap(Dictate);
+        rig.expect_listening(Dictate);
+        assert!(rig.handle.is_listening());
         rig.escape();
 
         assert_eq!(rig.next_status(), Status::Cancelled);
+        assert!(!rig.handle.is_listening());
         assert_eq!(rig.log(|l| (l.stops, l.cancels)), (0, 1));
-        assert_eq!(
-            transcriber.calls(),
-            0,
-            "nothing reaches the speech provider"
-        );
+        assert_eq!(transcriber.calls(), 0);
+        assert!(rig.polisher.calls().is_empty());
         assert!(rig.inserter.inserted().is_empty());
         assert!(rig.store.saved().is_empty());
+    }
+
+    #[test]
+    fn a_new_dictation_can_start_immediately_after_escape_cancel() {
+        let rig = Rig::new(Options::default());
+
+        rig.tap(Dictate);
+        rig.expect_listening(Dictate);
+        rig.escape();
+        assert_eq!(rig.next_status(), Status::Cancelled);
+        assert!(!rig.handle.is_listening());
+
+        rig.tap(Dictate);
+        rig.expect_listening(Dictate);
+        assert!(rig.handle.is_listening());
+        assert_eq!(rig.log(|l| l.starts), 2);
+    }
+
+    #[test]
+    fn escape_while_microphone_is_still_opening_cancels_once_open() {
+        let transcriber = FakeTranscriber::new(Ok("hello team"));
+        let rig = Rig::new(Options {
+            start_delay: Duration::from_millis(200),
+            transcriber: transcriber.clone(),
+            ..Options::default()
+        });
+
+        rig.tap(Dictate);
+        assert_eq!(
+            rig.next_raw(),
+            Status::Listening {
+                action: Dictate,
+                level: 0.0
+            }
+        );
+        assert!(rig.handle.is_listening());
+        rig.escape();
+
+        assert_eq!(rig.next_status(), Status::Cancelled);
+        assert!(!rig.handle.is_listening());
+        assert_eq!(rig.log(|l| (l.stops, l.cancels)), (0, 1));
+        assert_eq!(transcriber.calls(), 0);
+        assert!(rig.polisher.calls().is_empty());
+    }
+
+    #[test]
+    fn entering_working_clears_listening_and_ignores_escape() {
+        let rig = Rig::new(Options {
+            stop_delay: Duration::from_millis(150),
+            transcriber: Arc::new(SlowTranscriber(Duration::from_millis(150))),
+            ..Options::default()
+        });
+
+        rig.tap(Dictate);
+        rig.expect_listening(Dictate);
+        assert!(rig.handle.is_listening());
+        hold(Duration::from_millis(550));
+        rig.tap(Dictate);
+
+        assert_eq!(rig.next_status(), Status::Working(Dictate));
+        assert!(!rig.handle.is_listening());
+        rig.escape();
+        assert_eq!(rig.next_status(), Status::Done);
+        assert!(!rig.handle.is_listening());
     }
 
     #[test]
@@ -647,11 +768,13 @@ mod tests {
             rig.next_status(),
             Status::Problem(Problem::MicrophonePermission)
         );
+        assert!(!rig.handle.is_listening());
         rig.tap(AskAi);
         assert_eq!(
             rig.next_status(),
             Status::Problem(Problem::MicrophonePermission)
         );
+        assert!(!rig.handle.is_listening());
 
         assert_eq!(rig.log(|l| (l.starts, l.stops)), (2, 0));
     }
@@ -728,6 +851,7 @@ mod tests {
             shortcuts,
             settings,
             status,
+            listening: _,
         } = rig.handle.clone();
         drop(settings);
         let Rig { handle, .. } = rig;
@@ -764,9 +888,12 @@ mod tests {
         let rig = Rig::new(Options::default());
         rig.tap(Dictate);
         rig.expect_listening(Dictate);
+        assert!(rig.handle.is_listening());
+        let listening = Arc::clone(&rig.handle.listening);
 
         let (_, _, recorder) = rig.shut_down();
 
+        assert!(!listening.load(Ordering::Acquire));
         assert_eq!(recorder.lock().unwrap().cancels, 1);
     }
 

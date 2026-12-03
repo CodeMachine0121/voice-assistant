@@ -1,6 +1,7 @@
 //! Services for unit tests: in-memory stores and recorders of what was asked of them.
 use super::{fakes, settings_saver, AppFocus, Permissions, RepaintHandle, Services};
 use crossbeam_channel::{unbounded, Receiver, Sender};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use voice_core::{EngineHandle, HistoryStore, Settings, SettingsStore, Status};
 use voice_stt::{OpenAiKey, SecretStore};
@@ -157,6 +158,7 @@ pub fn test_services() -> (Services, Probe) {
             shortcuts: shortcuts_tx,
             settings: settings_tx.clone(),
             status: status_rx,
+            listening: Arc::new(AtomicBool::new(false)),
         },
         repaint: RepaintHandle::default(),
         list_input_devices: Arc::new(|| vec!["Mic A".to_string()]),
